@@ -1,0 +1,16 @@
+OpenPER Antivirus — Proyecto Homenaje de Código Abierto
+===========================================================
+
+1. Código fuente original y adaptado del repositorio ClamGuard (https://github.com/davidcasascompetenciadigital-prog/ClamGuard):
+   Distribuido bajo licencia Creative Commons Atribución-CompartirIgual 4.0 Internacional (CC BY-SA 4.0).
+   https://creativecommons.org/licenses/by-sa/4.0/
+
+2. Motor ClamAV / freshclam / clamd:
+   ClamAV es propiedad de Cisco Systems, Inc. / Talos y se distribuye por separado bajo
+   GNU General Public License v2 (GPLv2). OpenPER Antivirus no redistribuye binarios de ClamAV;
+   los descarga o detecta desde la instalación oficial del usuario.
+
+3. Aviso de marca y homenaje:
+   "PER Antivirus" es una marca histórica asociada a PER SYSTEMS S.A.
+   OpenPER Antivirus es un proyecto independiente sin afiliación comercial ni redistribución
+   de código o bases de firmas propietarias de PER SYSTEMS S.A.

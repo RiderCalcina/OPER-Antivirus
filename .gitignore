@@ -1,0 +1,15 @@
+# Compilacion .NET / Visual Studio
+bin/
+obj/
+dist/
+dist-v*/
+.vs/
+*.user
+*.suo
+*.pdb
+*.cache
+
+# Datos temporales y logs locales
+*.log
+*.tmp
+perrpt.txt
