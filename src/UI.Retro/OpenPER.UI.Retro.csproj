@@ -14,6 +14,9 @@
     <EmbeddedResource Include="..\..\OPERlogo.png">
       <LogicalName>OpenPER.UI.Retro.OPERlogo.png</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="..\..\lookandfeel.png">
+      <LogicalName>OpenPER.UI.Retro.lookandfeel.png</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="app.ico">
       <LogicalName>OpenPER.UI.Retro.app.ico</LogicalName>
     </EmbeddedResource>

@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
 
@@ -286,8 +287,154 @@ namespace OpenPER.UI.Retro
             }
         }
 
+        private static readonly object LookAndFeelLock = new object();
+        private static Bitmap _cachedLookAndFeel;
+        private static bool _lookAndFeelAttempted;
+
+        public static Bitmap GetLookAndFeelBitmap()
+        {
+            if (_lookAndFeelAttempted) return _cachedLookAndFeel;
+            lock (LookAndFeelLock)
+            {
+                if (_lookAndFeelAttempted) return _cachedLookAndFeel;
+                _lookAndFeelAttempted = true;
+                Bitmap raw = LoadRawLookAndFeel();
+                if (raw == null) return null;
+                try
+                {
+                    _cachedLookAndFeel = CropAndScaleLookAndFeel(raw, 960);
+                }
+                finally
+                {
+                    raw.Dispose();
+                }
+                return _cachedLookAndFeel;
+            }
+        }
+
+        private static Bitmap LoadRawLookAndFeel()
+        {
+            try
+            {
+                Assembly asm = typeof(RetroArt).Assembly;
+                using (Stream s = asm.GetManifestResourceStream("OpenPER.UI.Retro.lookandfeel.png"))
+                {
+                    if (s != null)
+                    {
+                        using (Image img = Image.FromStream(s))
+                            return new Bitmap(img);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string diskPath = Path.Combine(AppContext.BaseDirectory, "lookandfeel.png");
+                if (File.Exists(diskPath))
+                {
+                    using (Image img = Image.FromFile(diskPath))
+                        return new Bitmap(img);
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static Bitmap CropAndScaleLookAndFeel(Bitmap src, int maxHeight)
+        {
+            Rectangle crop = FindOpaqueBounds(src);
+            int targetH = Math.Min(crop.Height, maxHeight);
+            int targetW = Math.Max(1, (int)Math.Round(crop.Width * (targetH / (double)crop.Height)));
+            Bitmap result = new Bitmap(targetW, targetH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(result))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                g.DrawImage(src, new Rectangle(0, 0, targetW, targetH), crop, GraphicsUnit.Pixel);
+            }
+            return result;
+        }
+
+        private static Rectangle FindOpaqueBounds(Bitmap bmp)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = data.Stride;
+                byte[] bytes = new byte[stride * h];
+                System.Runtime.InteropServices.Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+
+                int minX = w, minY = h, maxX = -1, maxY = -1;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (bytes[row + x * 4 + 3] > 8)
+                        {
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                }
+                if (maxX < minX || maxY < minY) return new Rectangle(0, 0, w, h);
+                return Rectangle.FromLTRB(minX, minY, maxX + 1, maxY + 1);
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+        }
+
+        public static void DrawLookAndFeelWatermark(Graphics g, RectangleF destRect, float opacity = 0.26f)
+        {
+            Bitmap bmp = GetLookAndFeelBitmap();
+            if (bmp == null || destRect.Width <= 1f || destRect.Height <= 1f) return;
+
+            InterpolationMode prevInterp = g.InterpolationMode;
+            PixelOffsetMode prevOffset = g.PixelOffsetMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            ColorMatrix matrix = new ColorMatrix { Matrix33 = opacity };
+            using (ImageAttributes attrs = new ImageAttributes())
+            {
+                attrs.SetColorMatrix(matrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                PointF[] destPoints =
+                {
+                    new PointF(destRect.Left, destRect.Top),
+                    new PointF(destRect.Right, destRect.Top),
+                    new PointF(destRect.Left, destRect.Bottom)
+                };
+                g.DrawImage(bmp, destPoints, new RectangleF(0, 0, bmp.Width, bmp.Height), GraphicsUnit.Pixel, attrs);
+            }
+
+            g.InterpolationMode = prevInterp;
+            g.PixelOffsetMode = prevOffset;
+        }
+
         public static void DrawInspectorWatermark(Graphics g, Rectangle bounds)
         {
+            Bitmap bmp = GetLookAndFeelBitmap();
+            if (bmp != null)
+            {
+                if (bounds.Width < 120 || bounds.Height < 120) return;
+                float drawH = Math.Min(bounds.Height - 4f, 320f);
+                float drawW = drawH * ((float)bmp.Width / bmp.Height);
+                DrawLookAndFeelWatermark(g, new RectangleF(bounds.Right - drawW - 8f, bounds.Bottom - drawH - 2f, drawW, drawH));
+                return;
+            }
             if (bounds.Width < 120 || bounds.Height < 140) return;
             DrawInspectorCore(g, bounds.Right - 142f, bounds.Bottom - 165f, 1.0f, sketchMode: false);
         }

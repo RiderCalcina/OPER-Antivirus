@@ -53,7 +53,28 @@ namespace OpenPER.UI.Retro
             public BufferedTableLayoutPanel()
             {
                 DoubleBuffered = true;
-                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+        }
+
+        private sealed class BufferedFlowLayoutPanel : FlowLayoutPanel
+        {
+            public BufferedFlowLayoutPanel()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            protected override void OnScroll(ScrollEventArgs se)
+            {
+                base.OnScroll(se);
+                Invalidate();
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                base.OnMouseWheel(e);
+                Invalidate();
             }
         }
 
@@ -730,11 +751,6 @@ namespace OpenPER.UI.Retro
             bottomOptionsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             bottomOptionsRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bottomOptionsRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            bottomOptionsRow.Paint += delegate(object s, PaintEventArgs e)
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                RetroArt.DrawInspectorWatermark(e.Graphics, bottomOptionsRow.ClientRectangle);
-            };
 
             GroupBox grpOptions = new GroupBox
             {
@@ -742,7 +758,7 @@ namespace OpenPER.UI.Retro
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(10, 8, 16, 10),
-                BackColor = Color.White,
+                BackColor = Color.Transparent,
                 Font = RetroTheme.BaseFont,
                 Margin = new Padding(0, 0, 12, 0)
             };
@@ -752,6 +768,7 @@ namespace OpenPER.UI.Retro
                 WrapContents = false,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.Transparent,
                 Dock = DockStyle.Fill
             };
             _chkAutoQuarantine = CreateOptionCheck("Eliminar Virus automáticamente (mover a cuarentena)");
@@ -865,7 +882,7 @@ namespace OpenPER.UI.Retro
             bottomArea.Controls.Add(scanStrip);
 
             // Rejilla de unidades en el centro (con pintura de fondo blanca)
-            _flowDrives = new FlowLayoutPanel
+            _flowDrives = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 BackColor = Color.White,
@@ -873,10 +890,53 @@ namespace OpenPER.UI.Retro
                 Padding = new Padding(4, 8, 4, 8)
             };
 
+            _flowDrives.Paint += delegate(object s, PaintEventArgs e)
+            {
+                RectangleF rect = ComputeExploreWatermarkRect(page.ClientSize.Width, _flowDrives.Height, bottomOptionsRow.Height);
+                if (rect.IsEmpty) return;
+                // _flowDrives está inmediatamente encima de bottomOptionsRow; desplazamos Y hacia abajo para alinear la mitad superior
+                rect.Y += _flowDrives.Height;
+                RetroArt.DrawLookAndFeelWatermark(e.Graphics, rect);
+            };
+            bottomOptionsRow.Paint += delegate(object s, PaintEventArgs e)
+            {
+                RectangleF rect = ComputeExploreWatermarkRect(page.ClientSize.Width, _flowDrives.Height, bottomOptionsRow.Height);
+                if (rect.IsEmpty) return;
+                RetroArt.DrawLookAndFeelWatermark(e.Graphics, rect);
+            };
+            page.SizeChanged += delegate
+            {
+                _flowDrives.Invalidate();
+                bottomOptionsRow.Invalidate();
+            };
+
             page.Controls.Add(_flowDrives);
             page.Controls.Add(bottomArea);
             page.Controls.Add(topPanel);
             return page;
+        }
+
+        private static RectangleF ComputeExploreWatermarkRect(int areaWidth, int flowHeight, int optionsHeight)
+        {
+            Bitmap bmp = RetroArt.GetLookAndFeelBitmap();
+            if (bmp == null) return RectangleF.Empty;
+
+            int totalHeight = Math.Max(0, flowHeight) + Math.Max(0, optionsHeight);
+            if (areaWidth < 160 || totalHeight < 120) return RectangleF.Empty;
+
+            float aspect = (float)bmp.Width / bmp.Height;
+            float drawH = Math.Min(330f, Math.Max(140f, totalHeight * 0.88f));
+            float drawW = drawH * aspect;
+            float maxW = areaWidth * 0.42f;
+            if (drawW > maxW)
+            {
+                drawW = maxW;
+                drawH = drawW / aspect;
+            }
+
+            float x = areaWidth - drawW - 8f;
+            float yInBottom = optionsHeight - drawH - 2f;
+            return new RectangleF(x, yInBottom, drawW, drawH);
         }
 
         private CheckBox CreateOptionCheck(string text)
@@ -886,7 +946,7 @@ namespace OpenPER.UI.Retro
                 Text = text,
                 AutoSize = true,
                 Margin = new Padding(0, 2, 0, 2),
-                BackColor = Color.White
+                BackColor = Color.Transparent
             };
             chk.CheckedChanged += delegate { SaveScanOptions(); };
             return chk;
@@ -1555,7 +1615,7 @@ namespace OpenPER.UI.Retro
             {
                 Width = 114,
                 Height = 84,
-                BackColor = Color.White,
+                BackColor = Color.Transparent,
                 Margin = new Padding(6, 4, 6, 8),
                 Cursor = Cursors.Hand
             };
@@ -1564,6 +1624,7 @@ namespace OpenPER.UI.Retro
             {
                 Location = new Point(10, 14),
                 Size = new Size(16, 16),
+                BackColor = Color.Transparent,
                 Checked = isChecked,
                 Tag = item
             };
@@ -1577,6 +1638,7 @@ namespace OpenPER.UI.Retro
                 SizeMode = PictureBoxSizeMode.CenterImage,
                 Location = new Point(34, 4),
                 Size = new Size(44, 40),
+                BackColor = Color.Transparent,
                 Cursor = Cursors.Hand
             };
             Label lbl = new Label
@@ -1584,6 +1646,7 @@ namespace OpenPER.UI.Retro
                 Text = item.Caption,
                 Location = new Point(2, 46),
                 Size = new Size(110, 34),
+                BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.TopCenter,
                 Font = new Font("Tahoma", 7.75f),
                 Cursor = Cursors.Hand
