@@ -73,6 +73,42 @@ namespace OpenPER.UI.Retro
 
     public sealed class PerAboutPanel : Panel
     {
+        private sealed class BufferedAboutTable : TableLayoutPanel
+        {
+            public BufferedAboutTable()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                base.OnPaintBackground(e);
+                Bitmap bmp = RetroArt.GetLookAndFeelBitmap();
+                if (bmp == null)
+                {
+                    RetroArt.DrawInspectorPortrait(e.Graphics, ClientRectangle);
+                    return;
+                }
+                int w = ClientSize.Width;
+                int h = ClientSize.Height;
+                if (w < 120 || h < 120) return;
+
+                float aspect = (float)bmp.Width / bmp.Height;
+                float drawH = Math.Min(295f, Math.Max(165f, h * 0.76f));
+                float drawW = drawH * aspect;
+                float maxW = w * 0.66f;
+                if (drawW > maxW)
+                {
+                    drawW = maxW;
+                    drawH = drawW / aspect;
+                }
+                float x = w - drawW - 2f;
+                float y = Math.Max(40f, h - drawH - 18f);
+                RetroArt.DrawLookAndFeelWatermark(e.Graphics, new RectangleF(x, y, drawW, drawH), 0.44f);
+            }
+        }
+
         private readonly Label _lblEngineLine;
         private readonly Label _lblIssueDate;
         private readonly Label _lblVirusDate;
@@ -83,42 +119,30 @@ namespace OpenPER.UI.Retro
         {
             BackColor = Color.White;
             Font = RetroTheme.BaseFont;
-            Padding = new Padding(10, 0, 14, 10);
+            Padding = new Padding(0, 0, 12, 8);
 
             TableLayoutPanel root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 1,
+                RowCount = 2,
                 BackColor = Color.White,
-                Margin = new Padding(0)
+                Margin = new Padding(0),
+                Padding = new Padding(0)
             };
-            root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // Columna izquierda: banda vertical carmesi + 3 enlaces inferiores clasicos
-            TableLayoutPanel leftCol = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 1,
-                RowCount = 2,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Color.White,
-                Margin = new Padding(0, 0, 16, 0)
-            };
-            leftCol.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            leftCol.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            leftCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
+            // Banda vertical carmesi estrecha y pegada a la izquierda (sin ensancharse por los enlaces)
             Panel crimsonRibbon = new Panel
             {
                 Dock = DockStyle.Fill,
-                MinimumSize = new Size(92, 230),
-                Width = 92,
+                MinimumSize = new Size(64, 240),
+                Width = 64,
                 BackColor = Color.White,
-                Margin = new Padding(0, 0, 0, 10)
+                Margin = new Padding(0, 0, 12, 4)
             };
             crimsonRibbon.Paint += delegate(object s, PaintEventArgs e)
             {
@@ -133,8 +157,11 @@ namespace OpenPER.UI.Retro
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.White,
-                Margin = new Padding(2, 4, 0, 2)
+                Margin = new Padding(8, 2, 0, 2)
             };
+            linksBox.Controls.Add(CreateRetroUrlLink(
+                "github.com/RiderCalcina/OPER-Antivirus",
+                "https://github.com/RiderCalcina/OPER-Antivirus"));
             linksBox.Controls.Add(CreateRetroUrlLink(
                 "github.com/ClamGuard",
                 "https://github.com/davidcasascompetenciadigital-prog/ClamGuard"));
@@ -145,26 +172,23 @@ namespace OpenPER.UI.Retro
                 "creativecommons.org/cc-by-sa",
                 "https://creativecommons.org/licenses/by-sa/4.0/"));
 
-            leftCol.Controls.Add(crimsonRibbon, 0, 0);
-            leftCol.Controls.Add(linksBox, 0, 1);
-
-            // Columna derecha: cabecera + boton Aceptar + fechas + caja Fixed3D + inspector
-            TableLayoutPanel rightCol = new TableLayoutPanel
+            // Columna derecha: texto superior ordenado, amplio espacio para lookandfeel.png y recuadro de licencia abajo
+            BufferedAboutTable rightCol = new BufferedAboutTable
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
                 RowCount = 4,
                 BackColor = Color.White,
-                Padding = new Padding(0, 12, 0, 0),
+                Padding = new Padding(2, 10, 0, 0),
                 Margin = new Padding(0)
             };
             rightCol.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             rightCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            rightCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            rightCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             rightCol.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            rightCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rightCol.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // Fila 1: Titulo version + bloque copyright/fechas a la izq, Aceptar arriba derecha
+            // Fila 1: Titulo version + desarrollador + fechas a la izq, Aceptar arriba derecha
             TableLayoutPanel topRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -172,7 +196,8 @@ namespace OpenPER.UI.Retro
                 RowCount = 1,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Margin = new Padding(0, 0, 0, 12)
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 4)
             };
             topRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             topRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -184,41 +209,65 @@ namespace OpenPER.UI.Retro
                 WrapContents = false,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             Label lblVersion = new Label
             {
-                Text = "OPENPER ANTIVIRUS (OPER) VERSION " + AppPaths.ProductVersion,
+                Text = "OPENPER ANTIVIRUS (OPER) v" + AppPaths.ProductVersion,
                 Font = new Font("Tahoma", 9.5f, FontStyle.Bold),
                 ForeColor = Color.Black,
+                BackColor = Color.Transparent,
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 6)
             };
             Label lblCopy1 = new Label
             {
-                Text = "Proyecto OpenPER (OPER) · Sin afiliación a PER Systems S.A.",
+                Text = "Homenaje libre · Sin afiliación a PER Systems S.A.",
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 3)
+            };
+            Label lblDeveloper = new Label
+            {
+                Text = "Desarrollador: RiderCalcina",
+                Font = RetroTheme.BoldFont,
+                ForeColor = Color.FromArgb(30, 30, 35),
+                BackColor = Color.Transparent,
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 1)
             };
+            LinkLabel lnkRepo = CreateRetroUrlLink(
+                "https://github.com/RiderCalcina/OPER-Antivirus",
+                "https://github.com/RiderCalcina/OPER-Antivirus");
+            lnkRepo.BackColor = Color.Transparent;
+            lnkRepo.Margin = new Padding(0, 0, 0, 4);
+
             _lblEngineLine = new Label
             {
-                Text = "Base: repositorio ClamGuard · Motor: ClamAV",
+                Text = "Base: ClamGuard · Motor: ClamAV",
+                BackColor = Color.Transparent,
                 AutoSize = true,
-                Margin = new Padding(0, 0, 0, 10)
+                Margin = new Padding(0, 0, 0, 7)
             };
             _lblIssueDate = new Label
             {
                 Text = "Fecha de emisión : -",
+                BackColor = Color.Transparent,
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 2)
             };
             _lblVirusDate = new Label
             {
                 Text = "Registro de virus : -",
+                BackColor = Color.Transparent,
                 AutoSize = true,
                 Margin = new Padding(0)
             };
-            infoFlow.Controls.AddRange(new Control[] { lblVersion, lblCopy1, _lblEngineLine, _lblIssueDate, _lblVirusDate });
+            infoFlow.Controls.AddRange(new Control[]
+            {
+                lblVersion, lblCopy1, lblDeveloper, lnkRepo, _lblEngineLine, _lblIssueDate, _lblVirusDate
+            });
 
             topRow.Controls.Add(infoFlow, 0, 0);
             if (showAcceptButton)
@@ -231,30 +280,40 @@ namespace OpenPER.UI.Retro
                     BackColor = RetroTheme.ClassicGray,
                     UseVisualStyleBackColor = true,
                     AutoSize = true,
-                    MinimumSize = new Size(92, 27),
+                    MinimumSize = new Size(88, 26),
                     Padding = new Padding(10, 2, 10, 2),
-                    Margin = new Padding(10, 0, 0, 0)
+                    Margin = new Padding(8, 0, 0, 0)
                 };
                 topRow.Controls.Add(AcceptActionButton, 1, 0);
             }
 
-            // Fila 2: Etiqueta "Este producto está licenciado a:"
+            // Fila 2: Espacio transparente amplio para destacar el homenaje grafico lookandfeel.png
+            Panel middleSpacer = new Panel
+            {
+                Dock = DockStyle.Fill,
+                MinimumSize = new Size(120, 86),
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+
+            // Fila 3: Etiqueta "Este producto está licenciado a:" ubicada más abajo
             Label lblLicHeader = new Label
             {
                 Text = "Este producto está licenciado a:",
+                BackColor = Color.Transparent,
                 AutoSize = true,
-                Margin = new Padding(0, 6, 0, 5)
+                Margin = new Padding(0, 4, 0, 4)
             };
 
-            // Fila 3: Caja clasica 3D hundida centrada
+            // Fila 4: Caja clasica 3D hundida centrada en la parte inferior
             Panel licBoxWrap = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 68,
+                Height = 56,
                 BorderStyle = BorderStyle.Fixed3D,
                 BackColor = Color.White,
-                Padding = new Padding(8, 6, 8, 6),
-                Margin = new Padding(0, 0, 0, 6)
+                Padding = new Padding(8, 4, 8, 4),
+                Margin = new Padding(0, 0, 0, 4)
             };
             _lblLicenseOwner = new Label
             {
@@ -265,27 +324,15 @@ namespace OpenPER.UI.Retro
             };
             licBoxWrap.Controls.Add(_lblLicenseOwner);
 
-            // Fila 4: Dibujo retro del detective en la esquina inferior derecha
-            Panel inspectorCanvas = new Panel
-            {
-                Dock = DockStyle.Fill,
-                MinimumSize = new Size(120, 106),
-                BackColor = Color.White,
-                Margin = new Padding(0)
-            };
-            inspectorCanvas.Paint += delegate(object s, PaintEventArgs e)
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                RetroArt.DrawInspectorPortrait(e.Graphics, inspectorCanvas.ClientRectangle);
-            };
-
             rightCol.Controls.Add(topRow, 0, 0);
-            rightCol.Controls.Add(lblLicHeader, 0, 1);
-            rightCol.Controls.Add(licBoxWrap, 0, 2);
-            rightCol.Controls.Add(inspectorCanvas, 0, 3);
+            rightCol.Controls.Add(middleSpacer, 0, 1);
+            rightCol.Controls.Add(lblLicHeader, 0, 2);
+            rightCol.Controls.Add(licBoxWrap, 0, 3);
 
-            root.Controls.Add(leftCol, 0, 0);
+            root.Controls.Add(crimsonRibbon, 0, 0);
             root.Controls.Add(rightCol, 1, 0);
+            root.Controls.Add(linksBox, 0, 1);
+            root.SetColumnSpan(linksBox, 2);
             Controls.Add(root);
 
             UpdateData(engine, sigs);
@@ -361,7 +408,7 @@ namespace OpenPER.UI.Retro
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(585, 435);
+            ClientSize = new Size(575, 470);
             BackColor = Color.White;
             Font = RetroTheme.BaseFont;
 
@@ -466,7 +513,7 @@ namespace OpenPER.UI.Retro
 
         public IocDialog()
         {
-            Text = "OPER - Escáner de Indicadores de Compromiso (STIX2)";
+            Text = "OPER - Revisar memoria y red";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
@@ -475,16 +522,16 @@ namespace OpenPER.UI.Retro
             Font = RetroTheme.BaseFont;
 
             _lblCount = new Label { Location = new Point(12, 12), AutoSize = true, Font = RetroTheme.BoldFont };
-            _btnUpdate = new Button { Text = "Actualizar IOCs", Location = new Point(12, 38), Size = new Size(125, 26) };
-            _btnScan = new Button { Text = "Buscar en el equipo", Location = new Point(145, 38), Size = new Size(140, 26) };
+            _btnUpdate = new Button { Text = "Actualizar lista", Location = new Point(12, 38), Size = new Size(125, 26) };
+            _btnScan = new Button { Text = "Revisar ahora", Location = new Point(145, 38), Size = new Size(140, 26) };
             Button btnClose = new Button { Text = "Cerrar", Location = new Point(508, 38), Size = new Size(80, 26) };
 
             _bar = new ProgressBar { Location = new Point(12, 74), Size = new Size(576, 18) };
             _lstLog = new ListBox { Location = new Point(12, 100), Size = new Size(576, 286), HorizontalScrollbar = true };
 
             ToolTip tip = new ToolTip { AutoPopDelay = 15000, InitialDelay = 250, ShowAlways = true };
-            RetroTheme.SetTip(tip, _btnUpdate, "Descarga listas públicas STIX2 (hashes, IPs y dominios maliciosos) hacia la caché local.");
-            RetroTheme.SetTip(tip, _btnScan, "Compara procesos en ejecución, tareas programadas, inicio, caché DNS y conexiones contra los IOCs descargados.");
+            RetroTheme.SetTip(tip, _btnUpdate, "Descarga desde internet la lista más reciente de archivos, programas y direcciones web peligrosas conocidas.");
+            RetroTheme.SetTip(tip, _btnScan, "Revisa programas abiertos, tareas automáticas, inicio de Windows y conexiones de red en busca de actividad sospechosa.");
 
             RefreshCount();
 
@@ -498,7 +545,7 @@ namespace OpenPER.UI.Retro
 
         private void RefreshCount()
         {
-            _lblCount.Text = "Indicadores STIX2 locales: " + IocStore.LocalIndicatorCount();
+            _lblCount.Text = "Patrones de amenaza guardados: " + IocStore.LocalIndicatorCount();
         }
 
         private void AddLog(string msg)
@@ -543,7 +590,7 @@ namespace OpenPER.UI.Retro
                 AddLog("Coincidencias encontradas: " + matches.Count);
                 foreach (IocMatch m in matches)
                 {
-                    AddLog("[ALERTA] " + m.Type + " = " + m.Indicator + " en " + m.Location);
+                    AddLog("[ALERTA] Posible rastro peligroso (" + m.Type + "): " + m.Indicator + " en " + m.Location);
                 }
             }
             finally
@@ -569,11 +616,11 @@ namespace OpenPER.UI.Retro
             BackColor = RetroTheme.WindowBg;
             Font = RetroTheme.BaseFont;
 
-            Button btnActive = new Button { Text = "Modo Activo", Location = new Point(12, 12), Size = new Size(115, 26) };
-            Button btnAllow = new Button { Text = "Permitir todo", Location = new Point(135, 12), Size = new Size(115, 26) };
-            Button btnBlock = new Button { Text = "Bloquear todo", Location = new Point(258, 12), Size = new Size(115, 26) };
-            Button btnRefresh = new Button { Text = "Actualizar estado", Location = new Point(381, 12), Size = new Size(115, 26) };
-            Button btnClose = new Button { Text = "Cerrar", Location = new Point(504, 12), Size = new Size(64, 26) };
+            Button btnActive = new Button { Text = "Protección normal", Location = new Point(12, 12), Size = new Size(118, 26) };
+            Button btnAllow = new Button { Text = "Permitir todo", Location = new Point(136, 12), Size = new Size(110, 26) };
+            Button btnBlock = new Button { Text = "Bloquear internet", Location = new Point(252, 12), Size = new Size(118, 26) };
+            Button btnRefresh = new Button { Text = "Ver estado", Location = new Point(376, 12), Size = new Size(116, 26) };
+            Button btnClose = new Button { Text = "Cerrar", Location = new Point(498, 12), Size = new Size(70, 26) };
 
             _txtStatus = new TextBox
             {
@@ -594,10 +641,10 @@ namespace OpenPER.UI.Retro
             btnClose.Click += delegate { Close(); };
 
             ToolTip tip = new ToolTip { AutoPopDelay = 15000, InitialDelay = 250, ShowAlways = true };
-            RetroTheme.SetTip(tip, btnActive, "Modo estándar: activa el firewall bloqueando conexiones entrantes no solicitadas y permitiendo salidas.");
-            RetroTheme.SetTip(tip, btnAllow, "Permite tráfico de entrada y salida temporalmente (útil para diagnóstico de red).");
-            RetroTheme.SetTip(tip, btnBlock, "Modo aislamiento de emergencia: bloquea todas las conexiones entrantes y salientes.");
-            RetroTheme.SetTip(tip, btnRefresh, "Consulta las reglas y perfiles vigentes en Windows Defender Firewall.");
+            RetroTheme.SetTip(tip, btnActive, "Configuración recomendada: bloquea entradas no autorizadas y te deja usar internet normalmente.");
+            RetroTheme.SetTip(tip, btnAllow, "Deja pasar todas las conexiones temporalmente (útil solo para probar fallos de red).");
+            RetroTheme.SetTip(tip, btnBlock, "Modo de emergencia: corta por completo las conexiones de entrada y salida de internet.");
+            RetroTheme.SetTip(tip, btnRefresh, "Muestra cómo está configurado actualmente el Cortafuegos de Windows.");
 
             Controls.AddRange(new Control[] { btnActive, btnAllow, btnBlock, btnRefresh, btnClose, _txtStatus });
             Shown += async delegate { await LoadStatusAsync(); };
@@ -605,7 +652,7 @@ namespace OpenPER.UI.Retro
 
         private async Task LoadStatusAsync()
         {
-            _txtStatus.Text = "Consultando estado de Windows Firewall...";
+            _txtStatus.Text = "Consultando estado del Cortafuegos de Windows...";
             _txtStatus.Text = await Task.Run(() => Firewall.GetStatus());
         }
 

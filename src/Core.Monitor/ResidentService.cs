@@ -780,13 +780,16 @@ namespace OpenPER.Core.Monitor
                 {
                     AppLog.Warn("Unidades extraíbles: " + ex.Message);
                 }
-                if (_token.WaitHandle.WaitOne(TimeSpan.FromSeconds(15))) break;
+                if (_token.WaitHandle.WaitOne(TimeSpan.FromSeconds(2))) break;
             }
         }
 
         private void CheckDrives()
         {
             DriveInfo[] drives = DriveInfo.GetDrives();
+            HashSet<string> activeRemovable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<DriveInfo> newlyConnected = new List<DriveInfo>();
+
             for (int i = 0; i < drives.Length; i++)
             {
                 DriveInfo drive = drives[i];
@@ -794,16 +797,36 @@ namespace OpenPER.Core.Monitor
                 {
                     if (drive.DriveType != DriveType.Removable || !drive.IsReady) continue;
                     string root = drive.RootDirectory.FullName;
-                    bool isNew;
-                    lock (_sync)
-                    {
-                        isNew = _known.Add(root);
-                    }
-                    if (isNew) ScanDrive(drive);
+                    activeRemovable.Add(root);
                 }
                 catch
                 {
                 }
+            }
+
+            lock (_sync)
+            {
+                // Si la memoria fue desconectada, se elimina del registro para reanalizarla al volver a conectarla.
+                _known.RemoveWhere(delegate(string knownRoot) { return !activeRemovable.Contains(knownRoot); });
+
+                for (int i = 0; i < drives.Length; i++)
+                {
+                    DriveInfo drive = drives[i];
+                    try
+                    {
+                        if (drive.DriveType != DriveType.Removable || !drive.IsReady) continue;
+                        string root = drive.RootDirectory.FullName;
+                        if (_known.Add(root)) newlyConnected.Add(drive);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            for (int i = 0; i < newlyConnected.Count; i++)
+            {
+                ScanDrive(newlyConnected[i]);
             }
         }
 
@@ -811,7 +834,7 @@ namespace OpenPER.Core.Monitor
         {
             string root = drive.RootDirectory.FullName;
             string label = string.IsNullOrEmpty(drive.VolumeLabel) ? root : drive.VolumeLabel + " (" + root + ")";
-            AppLog.Info("Unidad extraíble detectada: " + label + ". Iniciando análisis...");
+            AppLog.Info("Unidad extraíble detectada: " + label + ". Iniciando revisión USB...");
 
             Thread worker = new Thread(delegate()
             {
@@ -820,6 +843,16 @@ namespace OpenPER.Core.Monitor
                     AppSettings settings = _settings();
                     List<string> targets = new List<string>();
                     targets.Add(root);
+
+                    UsbCleanReport usbReport = UsbShield.ProcessRemovableTargets(
+                        targets, settings.CleanUsbShortcuts, settings.UnhideUsbFiles, _token, AppLog.Write);
+
+                    for (int i = 0; i < usbReport.Threats.Count; i++)
+                    {
+                        ScanThreat ut = usbReport.Threats[i];
+                        StateStore.RecordThreat(ut.Path, ut.Signature);
+                    }
+
                     ScanResult result = Scanner.Scan(settings, targets, _token, null,
                         delegate(LogLevel level, string message)
                         {
@@ -827,30 +860,45 @@ namespace OpenPER.Core.Monitor
                                 AppLog.Write(level, message);
                         });
 
-                    if (result.Canceled)
+                    if (result.Canceled || _token.IsCancellationRequested)
                     {
                         AppLog.Warn("Análisis de " + label + " cancelado.");
                         return;
                     }
-                    if (result.Failed)
+
+                    int totalThreats = usbReport.TotalUsbThreats + result.Threats.Count;
+                    if (result.Threats.Count > 0)
                     {
-                        AppLog.Error("Análisis de " + label + " falló: " + result.Error);
-                        return;
-                    }
-                    if (result.Threats.Count == 0)
-                    {
-                        AppLog.Ok("Unidad " + label + " limpia (" + result.FilesScanned + " archivo(s)).");
-                        return;
+                        AppLog.Threat("Unidad " + label + ": " + result.Threats.Count + " amenaza(s) detectada(s) por ClamAV.");
+                        for (int i = 0; i < result.Threats.Count; i++)
+                        {
+                            ScanThreat threat = result.Threats[i];
+                            AppLog.Threat("AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
+                            StateStore.RecordThreat(threat.Path, threat.Signature);
+                            ThreatActions.Apply(settings, threat.Path, threat.Signature, AppLog.Write);
+                        }
                     }
 
-                    AppLog.Threat("Unidad " + label + ": " + result.Threats.Count + " amenaza(s).");
-                    for (int i = 0; i < result.Threats.Count; i++)
+                    List<string> parts = new List<string>();
+                    if (result.Failed)
                     {
-                        ScanThreat threat = result.Threats[i];
-                        AppLog.Threat("AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
-                        StateStore.RecordThreat(threat.Path, threat.Signature);
-                        ThreatActions.Apply(settings, threat.Path, threat.Signature, AppLog.Write);
+                        AppLog.Warn("ClamAV no completó la revisión de " + label + ": " + result.Error);
+                        parts.Add(usbReport.TotalUsbThreats > 0 || usbReport.TotalUnhidden > 0
+                            ? "Escudo USB: " + usbReport.BuildUserSummary()
+                            : "Escudo USB aplicado (motor antivirus pendiente).");
                     }
+                    else
+                    {
+                        parts.Add(totalThreats == 0
+                            ? string.Format("Limpia ({0} archivos revisados)", result.FilesScanned)
+                            : string.Format("{0} amenaza(s) bloqueada(s) en {1} archivos", totalThreats, result.FilesScanned));
+                        if (usbReport.TotalUnhidden > 0)
+                            parts.Add(string.Format("{0} elemento(s) oculto(s) recuperado(s)", usbReport.TotalUnhidden));
+                    }
+
+                    string summary = string.Join(" · ", parts);
+                    AppLog.Write(totalThreats > 0 ? LogLevel.Threat : LogLevel.Ok, "USB " + label + ": " + summary);
+                    StateStore.RecordUsbEvent(root, summary, totalThreats > 0);
                 }
                 catch (Exception ex)
                 {

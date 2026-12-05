@@ -27,6 +27,12 @@ namespace OpenPER.Core.Storage
         [DataMember(Order = 14)] public bool ScanAllFiles;
         [DataMember(Order = 15)] public bool WiseHeuristics;
         [DataMember(Order = 16)] public bool DetectPua;
+        [DataMember(Order = 17)] public bool MinimizeToTray;
+        [DataMember(Order = 18)] public bool AnimateTrayIcon;
+        [DataMember(Order = 19)] public bool CleanUsbShortcuts;
+        [DataMember(Order = 20)] public bool UnhideUsbFiles;
+        [DataMember(Order = 21)] public bool NotifyUsbEvents;
+        [DataMember(Order = 22)] public bool PlaySoundAlerts;
 
         public AppSettings()
         {
@@ -38,6 +44,12 @@ namespace OpenPER.Core.Storage
             ScanAllFiles = true;
             WiseHeuristics = true;
             DetectPua = false;
+            MinimizeToTray = true;
+            AnimateTrayIcon = true;
+            CleanUsbShortcuts = true;
+            UnhideUsbFiles = true;
+            NotifyUsbEvents = true;
+            PlaySoundAlerts = false;
             Normalize();
         }
 
@@ -53,6 +65,12 @@ namespace OpenPER.Core.Storage
             ScanAllFiles = true;
             WiseHeuristics = true;
             DetectPua = false;
+            MinimizeToTray = true;
+            AnimateTrayIcon = true;
+            CleanUsbShortcuts = true;
+            UnhideUsbFiles = true;
+            NotifyUsbEvents = true;
+            PlaySoundAlerts = false;
         }
 
         [OnDeserialized]
@@ -159,6 +177,10 @@ namespace OpenPER.Core.Storage
         [DataMember(Order = 7)] public string LastScanUtc;
         [DataMember(Order = 8)] public long LastScanFiles;
         [DataMember(Order = 9)] public int LastScanThreats;
+        [DataMember(Order = 10)] public string LastUsbEventUtc;
+        [DataMember(Order = 11)] public string LastUsbDrive;
+        [DataMember(Order = 12)] public string LastUsbSummary;
+        [DataMember(Order = 13)] public bool LastUsbHadThreats;
 
         public static DateTime? ParseUtc(string value)
         {
@@ -243,6 +265,17 @@ namespace OpenPER.Core.Storage
                 s.LastThreatUtc = AppState.ToUtc(DateTime.UtcNow);
                 s.LastThreatName = signature;
                 s.LastThreatPath = path;
+            });
+        }
+
+        public static void RecordUsbEvent(string drive, string summary, bool hadThreats)
+        {
+            Mutate(delegate(AppState s)
+            {
+                s.LastUsbEventUtc = AppState.ToUtc(DateTime.UtcNow);
+                s.LastUsbDrive = drive ?? string.Empty;
+                s.LastUsbSummary = summary ?? string.Empty;
+                s.LastUsbHadThreats = hadThreats;
             });
         }
     }

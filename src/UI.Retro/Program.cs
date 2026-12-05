@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Threading;
 using System.Windows.Forms;
@@ -9,16 +10,29 @@ namespace OpenPER.UI.Retro
 {
     internal static class Program
     {
+        internal static readonly int RestoreMessageId = RegisterWindowMessage("OpenPER_RestoreMainWindow_v1");
+
+        private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
         [STAThread]
         private static void Main(string[] args)
         {
             bool serviceMode = false;
+            bool startInTray = false;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
                 {
                     if (string.Equals(args[i], "--service", StringComparison.OrdinalIgnoreCase))
                         serviceMode = true;
+                    else if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
+                        startInTray = true;
                 }
             }
 
@@ -66,14 +80,21 @@ namespace OpenPER.UI.Retro
             {
                 if (!created)
                 {
-                    MessageBox.Show("OPER Antivirus ya se encuentra abierto.",
-                        "OPER Antivirus", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    if (RestoreMessageId != 0)
+                    {
+                        PostMessage(HWND_BROADCAST, RestoreMessageId, IntPtr.Zero, IntPtr.Zero);
+                    }
+                    else
+                    {
+                        MessageBox.Show("OPER Antivirus ya se encuentra abierto.",
+                            "OPER Antivirus", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
                     return;
                 }
 
                 AppPaths.EnsureLayout();
                 AppLog.Init("openper");
-                Application.Run(new MainForm());
+                Application.Run(new MainForm(startInTray));
                 try { mutex.ReleaseMutex(); } catch { }
             }
         }

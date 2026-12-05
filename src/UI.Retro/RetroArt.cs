@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace OpenPER.UI.Retro
 {
@@ -52,6 +53,9 @@ namespace OpenPER.UI.Retro
             return null;
         }
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
         public static Icon LoadWindowIcon()
         {
             try
@@ -67,6 +71,145 @@ namespace OpenPER.UI.Retro
             {
             }
             return null;
+        }
+
+        public static Icon[] CreateTrayAnimationFrames(int size = 32)
+        {
+            const int frameCount = 8;
+            Icon[] frames = new Icon[frameCount];
+            Bitmap logo = LoadOfficialLogo();
+            Rectangle? crop = logo != null ? FindOpaqueBounds(logo) : (Rectangle?)null;
+
+            try
+            {
+                for (int i = 0; i < frameCount; i++)
+                {
+                    using (Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.Clear(Color.Transparent);
+
+                            DrawTrayBaseLogo(g, logo, crop, size, grayscale: false);
+
+                            // Barrido circular rotatorio estilo radar sobre el marco del icono
+                            float angle = i * (360f / frameCount) - 90f;
+                            RectangleF arcRect = new RectangleF(1.5f, 1.5f, size - 3f, size - 3f);
+                            using (Pen trackPen = new Pen(Color.FromArgb(110, 220, 35, 35), 2.0f))
+                                g.DrawEllipse(trackPen, arcRect);
+                            using (Pen sweepPen = new Pen(Color.FromArgb(245, 255, 220, 90), 2.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawArc(sweepPen, arcRect, angle, 95f);
+
+                            // LED verde pulsante en esquina inferior derecha (monitor activo)
+                            float pulse = (i % 4 == 0 || i % 4 == 1) ? 8.5f : 7.0f;
+                            float ledX = size - pulse - 1f;
+                            float ledY = size - pulse - 1f;
+                            using (SolidBrush led = new SolidBrush(Color.FromArgb(32, 200, 82)))
+                                g.FillEllipse(led, ledX, ledY, pulse, pulse);
+                            using (Pen ledBorder = new Pen(Color.White, 1.2f))
+                                g.DrawEllipse(ledBorder, ledX, ledY, pulse, pulse);
+                        }
+                        frames[i] = CloneBitmapToIcon(bmp);
+                    }
+                }
+            }
+            finally
+            {
+                if (logo != null) logo.Dispose();
+            }
+            return frames;
+        }
+
+        public static Icon CreateTrayPausedIcon(int size = 32)
+        {
+            Bitmap logo = LoadOfficialLogo();
+            Rectangle? crop = logo != null ? FindOpaqueBounds(logo) : (Rectangle?)null;
+            try
+            {
+                using (Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.Clear(Color.Transparent);
+
+                        DrawTrayBaseLogo(g, logo, crop, size, grayscale: true);
+
+                        float led = 8.0f;
+                        float ledX = size - led - 1f;
+                        float ledY = size - led - 1f;
+                        using (SolidBrush grayDot = new SolidBrush(Color.FromArgb(145, 145, 152)))
+                            g.FillEllipse(grayDot, ledX, ledY, led, led);
+                        using (Pen ledBorder = new Pen(Color.White, 1.2f))
+                            g.DrawEllipse(ledBorder, ledX, ledY, led, led);
+                    }
+                    return CloneBitmapToIcon(bmp);
+                }
+            }
+            finally
+            {
+                if (logo != null) logo.Dispose();
+            }
+        }
+
+        private static void DrawTrayBaseLogo(Graphics g, Bitmap logo, Rectangle? crop, int size, bool grayscale)
+        {
+            if (logo != null && crop.HasValue)
+            {
+                Rectangle c = crop.Value;
+                float pad = 2.5f;
+                float avail = size - pad * 2f;
+                float scale = Math.Min(avail / c.Width, avail / c.Height);
+                float w = c.Width * scale;
+                float h = c.Height * scale;
+                float x = (size - w) * 0.5f;
+                float y = (size - h) * 0.5f;
+                PointF[] dest = { new PointF(x, y), new PointF(x + w, y), new PointF(x, y + h) };
+
+                if (grayscale)
+                {
+                    ColorMatrix cm = new ColorMatrix(new[]
+                    {
+                        new[] { 0.30f, 0.30f, 0.30f, 0f, 0f },
+                        new[] { 0.59f, 0.59f, 0.59f, 0f, 0f },
+                        new[] { 0.11f, 0.11f, 0.11f, 0f, 0f },
+                        new[] { 0f,    0f,    0f,    0.85f, 0f },
+                        new[] { 0f,    0f,    0f,    0f, 1f }
+                    });
+                    using (ImageAttributes attrs = new ImageAttributes())
+                    {
+                        attrs.SetColorMatrix(cm);
+                        g.DrawImage(logo, dest, c, GraphicsUnit.Pixel, attrs);
+                    }
+                }
+                else
+                {
+                    g.DrawImage(logo, dest, c, GraphicsUnit.Pixel);
+                }
+                return;
+            }
+
+            using (SolidBrush fallback = new SolidBrush(grayscale ? Color.Gray : Color.FromArgb(196, 20, 20)))
+                g.FillRectangle(fallback, 4, 4, size - 8, size - 8);
+        }
+
+        private static Icon CloneBitmapToIcon(Bitmap bmp)
+        {
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                using (Icon temp = Icon.FromHandle(hIcon))
+                    return (Icon)temp.Clone();
+            }
+            finally
+            {
+                DestroyIcon(hIcon);
+            }
         }
 
         public static Bitmap CreateDriveBitmap(RetroIconKind kind, int size = 36)
@@ -563,18 +706,40 @@ namespace OpenPER.UI.Retro
                     g.DrawPath(border, path);
             }
 
-            // Texto vertical rotado -90 grados (abajo hacia arriba)
+            // Texto vertical rotado -90 grados en una sola línea nítida
             var state = g.Save();
             g.TranslateTransform(bounds.Left + bounds.Width * 0.5f, bounds.Top + bounds.Height * 0.5f);
             g.RotateTransform(-90f);
-            float fontSize = Math.Max(14f, Math.Min(23f, bounds.Width * 0.25f));
-            using (Font f = new Font("Trebuchet MS", fontSize, FontStyle.Bold))
-            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+
+            float maxLen = Math.Max(40f, bounds.Height * 0.90f);
+            float maxThick = Math.Max(20f, bounds.Width * 0.78f);
+            float fontSize = Math.Min(21f, Math.Max(11f, maxThick * 0.42f));
+            Font chosen = null;
+            for (float sz = fontSize; sz >= 10f; sz -= 0.5f)
             {
-                RectangleF textRect = new RectangleF(-bounds.Height * 0.48f, -bounds.Width * 0.45f, bounds.Height * 0.96f, bounds.Width * 0.90f);
+                Font cand = new Font("Trebuchet MS", sz, FontStyle.Bold);
+                SizeF measured = g.MeasureString(text, cand);
+                if (measured.Width <= maxLen && measured.Height <= maxThick)
+                {
+                    chosen = cand;
+                    break;
+                }
+                cand.Dispose();
+            }
+            if (chosen == null) chosen = new Font("Trebuchet MS", 10f, FontStyle.Bold);
+
+            using (chosen)
+            using (StringFormat sf = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap
+            })
+            {
+                RectangleF textRect = new RectangleF(-bounds.Height * 0.48f, -bounds.Width * 0.48f, bounds.Height * 0.96f, bounds.Width * 0.96f);
                 using (SolidBrush shadow = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
-                    g.DrawString(text, f, shadow, new RectangleF(textRect.X + 1.5f, textRect.Y + 1.5f, textRect.Width, textRect.Height), sf);
-                g.DrawString(text, f, Brushes.White, textRect, sf);
+                    g.DrawString(text, chosen, shadow, new RectangleF(textRect.X + 1.5f, textRect.Y + 1.5f, textRect.Width, textRect.Height), sf);
+                g.DrawString(text, chosen, Brushes.White, textRect, sf);
             }
             g.Restore(state);
         }
