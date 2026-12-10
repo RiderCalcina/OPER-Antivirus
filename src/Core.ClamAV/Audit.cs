@@ -12,12 +12,17 @@ namespace OpenPER.Core.ClamAV
     {
         private const string SubcategoryGuid = "{0CCE921D-69AE-11D9-BED3-505054503030}";
 
+        private static string AuditPolExe
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "auditpol.exe"); }
+        }
+
         public static bool IsElevated { get { return AppPaths.IsAdministrator(); } }
 
         public static bool IsPolicyEnabled()
         {
             string o, e;
-            if (!RunCmd("auditpol /get /subcategory:" + SubcategoryGuid, out o, out e)) return false;
+            if (!RunAuditPol(out o, out e, "/get", "/subcategory:" + SubcategoryGuid)) return false;
             string lower = (o ?? string.Empty).ToLowerInvariant();
             if (lower.Contains("sin auditor") || lower.Contains("no auditing") || lower.Contains("none")) return false;
             return lower.Contains("acierto") || lower.Contains("success") || lower.Contains("error") || lower.Contains("failure");
@@ -27,7 +32,7 @@ namespace OpenPER.Core.ClamAV
         {
             error = string.Empty;
             string o, e;
-            if (!RunCmd("auditpol /set /subcategory:" + SubcategoryGuid + " /success:enable /failure:enable", out o, out e))
+            if (!RunAuditPol(out o, out e, "/set", "/subcategory:" + SubcategoryGuid, "/success:enable", "/failure:enable"))
             {
                 error = string.IsNullOrEmpty(e) ? o : e;
                 return false;
@@ -39,7 +44,7 @@ namespace OpenPER.Core.ClamAV
         {
             error = string.Empty;
             string o, e;
-            if (!RunCmd("auditpol /set /subcategory:" + SubcategoryGuid + " /success:disable /failure:disable", out o, out e))
+            if (!RunAuditPol(out o, out e, "/set", "/subcategory:" + SubcategoryGuid, "/success:disable", "/failure:disable"))
             {
                 error = string.IsNullOrEmpty(e) ? o : e;
                 return false;
@@ -56,7 +61,8 @@ namespace OpenPER.Core.ClamAV
             string scriptPath = null;
             try
             {
-                scriptPath = Path.Combine(Path.GetTempPath(), "ClamGuard-sacl-" + Guid.NewGuid().ToString("N") + ".ps1");
+                AppPaths.EnsureLayout();
+                scriptPath = Path.Combine(AppPaths.TempDir, "ClamGuard-sacl-" + Guid.NewGuid().ToString("N") + ".ps1");
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'Stop'");
                 sb.AppendLine("$path = " + PsQuote(path));
@@ -64,7 +70,12 @@ namespace OpenPER.Core.ClamAV
                 sb.AppendLine("$rights = " + PsQuote(rights));
                 if (enable)
                 {
-                    sb.AppendLine("$sid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-1-0'");
+                    sb.AppendLine("if ([string]::IsNullOrWhiteSpace($account) -or $account -eq 'Everyone' -or $account -eq 'Todos') {");
+                    sb.AppendLine("  $sid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-1-0'");
+                    sb.AppendLine("} else {");
+                    sb.AppendLine("  try { $sid = ([System.Security.Principal.NTAccount]$account).Translate([System.Security.Principal.SecurityIdentifier]) }");
+                    sb.AppendLine("  catch { $sid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-1-0' }");
+                    sb.AppendLine("}");
                     sb.AppendLine("$acl = Get-Acl -Path $path");
                     sb.AppendLine("$rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Success,Failure')");
                     sb.AppendLine("$acl.AddAuditRule($rule)");
@@ -109,8 +120,9 @@ namespace OpenPER.Core.ClamAV
             string outPath = null;
             try
             {
-                scriptPath = Path.Combine(Path.GetTempPath(), "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".ps1");
-                outPath = Path.Combine(Path.GetTempPath(), "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".txt");
+                AppPaths.EnsureLayout();
+                scriptPath = Path.Combine(AppPaths.TempDir, "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".ps1");
+                outPath = Path.Combine(AppPaths.TempDir, "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".txt");
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
@@ -200,20 +212,20 @@ namespace OpenPER.Core.ClamAV
         {
             try
             {
-                Match m = Regex.Match(text, pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                Match m = Regex.Match(text, pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline, TimeSpan.FromSeconds(1));
                 if (m.Success) return m.Groups[1].Value.Trim();
             }
             catch { }
             return string.Empty;
         }
 
-        private static bool RunCmd(string arguments, out string output, out string error)
+        private static bool RunAuditPol(out string output, out string error, params string[] args)
         {
             output = string.Empty;
             error = string.Empty;
             try
             {
-                ProcessResult r = Proc.Run("cmd.exe", "/c " + arguments, null, 60000, System.Threading.CancellationToken.None);
+                ProcessResult r = Proc.RunArgs(AuditPolExe, args, null, 60000, System.Threading.CancellationToken.None);
                 output = r.Output;
                 error = r.Error;
                 return r.ExitCode == 0;

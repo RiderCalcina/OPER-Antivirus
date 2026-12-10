@@ -22,7 +22,7 @@ namespace OpenPER.Core.ClamAV
                 return false;
             }
             string o, e;
-            if (!Firewall.RunNetsh("advfirewall reset", out o, out e))
+            if (!Firewall.RunNetshArgs(out o, out e, "advfirewall", "reset"))
             {
                 error = string.IsNullOrEmpty(e) ? o : e;
                 return false;
@@ -41,7 +41,7 @@ namespace OpenPER.Core.ClamAV
             {
                 AppPaths.EnsureLayout();
                 string o, e;
-                if (!Firewall.RunNetsh("advfirewall firewall show rule name=all", out o, out e)) return;
+                if (!Firewall.RunNetshArgs(out o, out e, "advfirewall", "firewall", "show", "rule", "name=all")) return;
                 List<string> names = new List<string>();
                 string[] lines = (o ?? string.Empty).Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
                 Dictionary<string, string> current = null;
@@ -72,10 +72,8 @@ namespace OpenPER.Core.ClamAV
                     string name = GetVal(b, "Nombre de regla", "Rule Name");
                     string enabled = GetVal(b, "Habilitada", "Enabled");
                     if (string.IsNullOrEmpty(name)) continue;
-                    if (enabled.IndexOf("S", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        enabled.IndexOf("Y", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        enabled.IndexOf("Yes", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        enabled.IndexOf("Si", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (enabled.StartsWith("S", StringComparison.OrdinalIgnoreCase) ||
+                        enabled.StartsWith("Y", StringComparison.OrdinalIgnoreCase))
                     {
                         if (!names.Contains(name)) names.Add(name);
                     }
@@ -88,20 +86,40 @@ namespace OpenPER.Core.ClamAV
 
         public static void RestoreEnabledRules()
         {
+            string scriptPath = null;
             try
             {
                 if (!File.Exists(StateFile)) return;
                 string[] names = File.ReadAllLines(StateFile);
+                StringBuilder script = new StringBuilder();
+                int count = 0;
                 for (int i = 0; i < names.Length; i++)
                 {
                     string name = names[i].Trim();
                     if (string.IsNullOrEmpty(name)) continue;
-                    string o, e;
-                    Firewall.RunNetsh("advfirewall firewall set rule name=\"" + name + "\" new enable=yes", out o, out e);
+                    if (name.IndexOf('"') >= 0 || name.IndexOf('\r') >= 0 || name.IndexOf('\n') >= 0) continue;
+                    script.Append("advfirewall firewall set rule name=\"")
+                          .Append(name)
+                          .AppendLine("\" new enable=yes");
+                    count++;
                 }
+
+                if (count > 0)
+                {
+                    AppPaths.EnsureLayout();
+                    scriptPath = Path.Combine(AppPaths.TempDir, "fw-restore-" + Guid.NewGuid().ToString("N") + ".txt");
+                    File.WriteAllText(scriptPath, script.ToString(), new UTF8Encoding(false));
+                    string o, e;
+                    Firewall.RunNetshArgs(out o, out e, "-f", scriptPath);
+                }
+
                 File.Delete(StateFile);
             }
             catch { }
+            finally
+            {
+                try { if (scriptPath != null && File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
+            }
         }
 
         private static string GetVal(Dictionary<string, string> b, params string[] keys)

@@ -125,10 +125,10 @@ namespace OpenPER.Core.ClamAV
                     HashSet<string> quarantinedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                     if (cleanShortcuts)
-                        InspectAndCleanShortcutsAndAutorun(full, root, token, report, quarantinedPaths, log);
+                        InspectAutorun(root, report, quarantinedPaths, log);
 
-                    if (unhideFiles && !token.IsCancellationRequested)
-                        UnhideSafeTree(full, token, report, quarantinedPaths, log);
+                    if (!token.IsCancellationRequested)
+                        ProcessDriveSinglePass(full, cleanShortcuts, unhideFiles, token, report, quarantinedPaths, log);
                 }
                 catch (Exception ex)
                 {
@@ -139,15 +139,12 @@ namespace OpenPER.Core.ClamAV
             return report;
         }
 
-        private static void InspectAndCleanShortcutsAndAutorun(
-            string basePath,
+        private static void InspectAutorun(
             string driveRoot,
-            CancellationToken token,
             UsbCleanReport report,
             HashSet<string> quarantinedPaths,
             Action<LogLevel, string> log)
         {
-            // 1. Revisar autorun.inf en la raíz de la memoria USB
             try
             {
                 string autorunPath = Path.Combine(driveRoot, "autorun.inf");
@@ -159,8 +156,17 @@ namespace OpenPER.Core.ClamAV
             catch
             {
             }
+        }
 
-            // 2. Revisar accesos directos (.lnk) en la raíz y carpetas visibles/ocultas (sin seguir enlaces simbólicos)
+        private static void ProcessDriveSinglePass(
+            string basePath,
+            bool cleanShortcuts,
+            bool unhideFiles,
+            CancellationToken token,
+            UsbCleanReport report,
+            HashSet<string> quarantinedPaths,
+            Action<LogLevel, string> log)
+        {
             Stack<string> dirs = new Stack<string>();
             dirs.Push(basePath);
 
@@ -169,48 +175,72 @@ namespace OpenPER.Core.ClamAV
                 if (token.IsCancellationRequested) break;
                 string current = dirs.Pop();
 
-                FileInfo[] files;
-                DirectoryInfo[] subdirs;
                 try
                 {
                     DirectoryInfo di = new DirectoryInfo(current);
-                    files = di.GetFiles("*.lnk");
-                    subdirs = di.GetDirectories();
+                    foreach (FileSystemInfo entry in di.EnumerateFileSystemInfos())
+                    {
+                        if (token.IsCancellationRequested) break;
+                        try
+                        {
+                            if (entry is FileInfo f)
+                            {
+                                bool isLnk = cleanShortcuts &&
+                                    string.Equals(f.Extension, ".lnk", StringComparison.OrdinalIgnoreCase);
+                                if (isLnk && IsSuspiciousShortcut(f, current, log))
+                                {
+                                    QuarantineUsbThreat(f.FullName, "USB.Shortcut.Malicioso", false, report, quarantinedPaths, log);
+                                    continue;
+                                }
+
+                                if (unhideFiles &&
+                                    !quarantinedPaths.Contains(f.FullName) &&
+                                    !ProtectedSystemNames.Contains(f.Name) &&
+                                    !string.Equals(f.Name, "autorun.inf", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    FileAttributes attrs = f.Attributes;
+                                    if ((attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                                    {
+                                        FileAttributes next = attrs & ~(FileAttributes.Hidden | FileAttributes.System);
+                                        if (next == 0) next = FileAttributes.Normal;
+                                        try { File.SetAttributes(f.FullName, next); }
+                                        catch { File.SetAttributes(f.FullName, next & ~FileAttributes.ReadOnly); }
+                                        report.FilesUnhidden++;
+                                    }
+                                }
+                            }
+                            else if (entry is DirectoryInfo sub)
+                            {
+                                if (IsProtectedSystemDirectory(sub.Name)) continue;
+                                FileAttributes attrs = sub.Attributes;
+                                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+
+                                if (unhideFiles && (attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                                {
+                                    FileAttributes next = attrs & ~(FileAttributes.Hidden | FileAttributes.System);
+                                    if (next == 0) next = FileAttributes.Directory;
+                                    try { File.SetAttributes(sub.FullName, next); }
+                                    catch { File.SetAttributes(sub.FullName, next & ~FileAttributes.ReadOnly); }
+                                    report.FoldersUnhidden++;
+                                }
+
+                                dirs.Push(sub.FullName);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
                 }
                 catch
                 {
-                    continue;
                 }
+            }
 
-                for (int i = 0; i < files.Length; i++)
-                {
-                    if (token.IsCancellationRequested) break;
-                    FileInfo lnk = files[i];
-                    try
-                    {
-                        if (IsSuspiciousShortcut(lnk, current, log))
-                        {
-                            QuarantineUsbThreat(lnk.FullName, "USB.Shortcut.Malicioso", false, report, quarantinedPaths, log);
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                for (int i = 0; i < subdirs.Length; i++)
-                {
-                    DirectoryInfo sub = subdirs[i];
-                    try
-                    {
-                        if (IsProtectedSystemDirectory(sub.Name)) continue;
-                        if ((sub.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
-                        dirs.Push(sub.FullName);
-                    }
-                    catch
-                    {
-                    }
-                }
+            if (unhideFiles && log != null && report.TotalUnhidden > 0)
+            {
+                log(LogLevel.Ok, string.Format("[USB Escudo] Se recuperaron {0} carpeta(s) y {1} archivo(s) oculto(s) en {2}.",
+                    report.FoldersUnhidden, report.FilesUnhidden, basePath));
             }
         }
 
@@ -350,122 +380,34 @@ namespace OpenPER.Core.ClamAV
                 sb.Append(Encoding.ASCII.GetString(data, start, data.Length - start)).Append(' ');
 
             // Cadenas UTF-16LE imprimibles
-            StringBuilder wide = new StringBuilder();
+            int wideStart = -1;
+            int wideCount = 0;
             for (int i = 0; i + 1 < data.Length; i += 2)
             {
-                char ch = (char)(data[i] | (data[i + 1] << 8));
-                if (ch >= 0x20 && ch <= 0x7E)
+                ushort code = (ushort)(data[i] | (data[i + 1] << 8));
+                if (code >= 0x20 && code <= 0x7E)
                 {
-                    wide.Append(ch);
+                    if (wideStart < 0) wideStart = i;
+                    wideCount++;
                 }
                 else
                 {
-                    if (wide.Length >= 4) sb.Append(wide.ToString()).Append(' ');
-                    wide.Clear();
+                    if (wideCount >= 4)
+                    {
+                        for (int j = wideStart; j < i; j += 2) sb.Append((char)data[j]);
+                        sb.Append(' ');
+                    }
+                    wideStart = -1;
+                    wideCount = 0;
                 }
             }
-            if (wide.Length >= 4) sb.Append(wide.ToString()).Append(' ');
+            if (wideCount >= 4 && wideStart >= 0)
+            {
+                for (int j = wideStart; j + 1 < data.Length; j += 2) sb.Append((char)data[j]);
+                sb.Append(' ');
+            }
 
             return sb.ToString();
-        }
-
-        private static void UnhideSafeTree(
-            string basePath,
-            CancellationToken token,
-            UsbCleanReport report,
-            HashSet<string> skipFiles,
-            Action<LogLevel, string> log)
-        {
-            Stack<string> dirs = new Stack<string>();
-            dirs.Push(basePath);
-
-            while (dirs.Count > 0)
-            {
-                if (token.IsCancellationRequested) break;
-                string current = dirs.Pop();
-
-                DirectoryInfo info;
-                FileInfo[] files;
-                DirectoryInfo[] subdirs;
-                try
-                {
-                    info = new DirectoryInfo(current);
-                    files = info.GetFiles();
-                    subdirs = info.GetDirectories();
-                }
-                catch
-                {
-                    continue;
-                }
-
-                for (int i = 0; i < files.Length; i++)
-                {
-                    if (token.IsCancellationRequested) break;
-                    FileInfo f = files[i];
-                    try
-                    {
-                        if (skipFiles.Contains(f.FullName)) continue;
-                        if (ProtectedSystemNames.Contains(f.Name)) continue;
-                        if (string.Equals(f.Name, "autorun.inf", StringComparison.OrdinalIgnoreCase)) continue;
-
-                        FileAttributes attrs = f.Attributes;
-                        if ((attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0)
-                        {
-                            FileAttributes next = attrs & ~(FileAttributes.Hidden | FileAttributes.System);
-                            if (next == 0) next = FileAttributes.Normal;
-                            try
-                            {
-                                File.SetAttributes(f.FullName, next);
-                            }
-                            catch
-                            {
-                                File.SetAttributes(f.FullName, next & ~FileAttributes.ReadOnly);
-                            }
-                            report.FilesUnhidden++;
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                for (int i = 0; i < subdirs.Length; i++)
-                {
-                    DirectoryInfo sub = subdirs[i];
-                    try
-                    {
-                        if (IsProtectedSystemDirectory(sub.Name)) continue;
-                        FileAttributes attrs = sub.Attributes;
-                        if ((attrs & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
-
-                        if ((attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0)
-                        {
-                            FileAttributes next = attrs & ~(FileAttributes.Hidden | FileAttributes.System);
-                            if (next == 0) next = FileAttributes.Directory;
-                            try
-                            {
-                                File.SetAttributes(sub.FullName, next);
-                            }
-                            catch
-                            {
-                                File.SetAttributes(sub.FullName, next & ~FileAttributes.ReadOnly);
-                            }
-                            report.FoldersUnhidden++;
-                        }
-
-                        dirs.Push(sub.FullName);
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            if (log != null && report.TotalUnhidden > 0)
-            {
-                log(LogLevel.Ok, string.Format("[USB Escudo] Se recuperaron {0} carpeta(s) y {1} archivo(s) oculto(s) en {2}.",
-                    report.FoldersUnhidden, report.FilesUnhidden, basePath));
-            }
         }
 
         private static bool IsProtectedSystemDirectory(string name)

@@ -5,6 +5,7 @@ using System.IO;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 using OpenPER.Core.Storage;
 using OpenPER.Core.ClamAV;
@@ -26,6 +27,7 @@ namespace OpenPER.Core.Monitor
         private Thread _supervisor;
         private readonly object _settingsSync = new object();
         private DateTime _settingsWriteUtc = DateTime.MinValue;
+        private int _scheduledTaskBusy;
 
         public ClamGuardService()
         {
@@ -92,6 +94,7 @@ namespace OpenPER.Core.Monitor
             CancellationToken token = _stop.Token;
             bool started = false;
             int defenderTicks = 0;
+            int schedulerTicks = 0;
             while (!token.IsCancellationRequested)
             {
                 try
@@ -112,6 +115,14 @@ namespace OpenPER.Core.Monitor
                     }
 
                     ReloadSettingsIfChanged();
+
+                    // Cada ~60 segundos se evalúan tareas programadas en tasks.json.
+                    schedulerTicks++;
+                    if (schedulerTicks >= 3)
+                    {
+                        schedulerTicks = 0;
+                        RunDueScheduledTasks(token);
+                    }
 
                     // Cada ~10 minutos se comprueba que Defender siga en pausa.
                     defenderTicks++;
@@ -149,6 +160,38 @@ namespace OpenPER.Core.Monitor
             }
 
             AppLog.Info("Supervisor detenido.");
+        }
+
+        private void RunDueScheduledTasks(CancellationToken token)
+        {
+            if (token.IsCancellationRequested) return;
+            if (Interlocked.CompareExchange(ref _scheduledTaskBusy, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    List<ScheduledScanTask> tasks = ScheduledTaskStore.Load();
+                    DateTime nowLocal = DateTime.Now;
+                    AppSettings settings = CurrentSettings;
+                    for (int i = 0; i < tasks.Count; i++)
+                    {
+                        if (token.IsCancellationRequested) break;
+                        ScheduledScanTask task = tasks[i];
+                        if (!TaskSchedulerRunner.IsDue(task, nowLocal)) continue;
+                        AppLog.Info("Ejecutando tarea programada: " + task.Name);
+                        TaskSchedulerRunner.RunTask(task, settings, token, null, AppLog.Write);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Error en tareas programadas: " + ex.Message);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _scheduledTaskBusy, 0);
+                }
+            });
         }
 
         private void ReloadSettingsIfChanged()
@@ -265,14 +308,24 @@ namespace OpenPER.Core.Monitor
             lock (_sync)
             {
                 int port = _settings().ClamdPort;
+                AppSettings settings = _settings();
+                string dir = AppPaths.FindClamAvDirectory(settings.ClamAvDirectory);
+                string expectedClamd = ClamAv.GetExe(dir, "clamd.exe");
+
                 if (ClamAv.Ping(port, 800))
                 {
-                    if (!_owned && !_reportedExternal)
+                    if (_owned || IsTrustedClamdRunning(expectedClamd))
                     {
-                        AppLog.Info("Se usará la instancia de clamd que ya está en el puerto " + port + ".");
-                        _reportedExternal = true;
+                        if (!_owned && !_reportedExternal)
+                        {
+                            AppLog.Info("Se usará la instancia verificada de clamd que ya está en el puerto " + port + ".");
+                            _reportedExternal = true;
+                        }
+                        return true;
                     }
-                    return true;
+                    AppLog.Error("El puerto " + port + " responde a PING, pero no pertenece a un proceso clamd.exe verificado. Se omite por seguridad.");
+                    _lastFailure = DateTime.UtcNow;
+                    return false;
                 }
 
                 if (_process != null)
@@ -293,9 +346,7 @@ namespace OpenPER.Core.Monitor
 
                 if (DateTime.UtcNow - _lastFailure < TimeSpan.FromSeconds(30)) return false;
 
-                AppSettings settings = _settings();
-                string dir = AppPaths.FindClamAvDirectory(settings.ClamAvDirectory);
-                string clamd = ClamAv.GetExe(dir, "clamd.exe");
+                string clamd = expectedClamd;
                 if (clamd == null)
                 {
                     AppLog.Warn("No se encontró clamd.exe; el residente esperará a que ClamAV esté instalado.");
@@ -402,12 +453,60 @@ namespace OpenPER.Core.Monitor
             try { return process.Id; } catch { return 0; }
         }
 
+        private static bool IsTrustedClamdRunning(string expectedClamdPath)
+        {
+            if (string.IsNullOrEmpty(expectedClamdPath)) return false;
+            Process[] procs = null;
+            try
+            {
+                string expectedFull = Path.GetFullPath(expectedClamdPath);
+                procs = Process.GetProcessesByName("clamd");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        string modulePath = procs[i].MainModule != null ? procs[i].MainModule.FileName : null;
+                        if (!string.IsNullOrEmpty(modulePath) &&
+                            string.Equals(Path.GetFullPath(modulePath), expectedFull, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
+                }
+            }
+            return false;
+        }
+
         private static string LastLogHint()
         {
             try
             {
                 if (!File.Exists(AppPaths.ClamdLog)) return string.Empty;
-                string[] lines = File.ReadAllLines(AppPaths.ClamdLog);
+                const int TailBytes = 4096;
+                string tailText;
+                using (FileStream fs = new FileStream(AppPaths.ClamdLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long offset = Math.Max(0L, fs.Length - TailBytes);
+                    fs.Seek(offset, SeekOrigin.Begin);
+                    byte[] buf = new byte[(int)(fs.Length - offset)];
+                    int read = fs.Read(buf, 0, buf.Length);
+                    tailText = Encoding.UTF8.GetString(buf, 0, read);
+                }
+                string[] lines = tailText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 StringBuilder sb = new StringBuilder("Últimas líneas de clamd.log: ");
                 int start = Math.Max(0, lines.Length - 4);
                 for (int i = start; i < lines.Length; i++)
@@ -440,6 +539,8 @@ namespace OpenPER.Core.Monitor
         private readonly object _sync = new object();
         private readonly Dictionary<string, PendingFile> _pending =
             new Dictionary<string, PendingFile>(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<string> _overflowQueue = new Queue<string>();
+        private readonly HashSet<string> _overflowSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
         private Thread _worker;
@@ -475,6 +576,8 @@ namespace OpenPER.Core.Monitor
             {
                 DisposeWatchers();
                 _pending.Clear();
+                _overflowQueue.Clear();
+                _overflowSet.Clear();
             }
             if (_worker != null)
             {
@@ -596,14 +699,21 @@ namespace OpenPER.Core.Monitor
                 lock (_sync)
                 {
                     PendingFile entry;
-                    if (!_pending.TryGetValue(path, out entry))
+                    if (_pending.TryGetValue(path, out entry))
                     {
-                        if (_pending.Count > 4000) _pending.Clear();
+                        entry.LastUtc = now;
+                    }
+                    else if (_pending.Count < 16384)
+                    {
                         entry = new PendingFile();
                         entry.FirstUtc = now;
+                        entry.LastUtc = now;
                         _pending[path] = entry;
                     }
-                    entry.LastUtc = now;
+                    else if (_overflowQueue.Count < 16384 && _overflowSet.Add(path))
+                    {
+                        _overflowQueue.Enqueue(path);
+                    }
                 }
                 _wake.Set();
             }
@@ -634,6 +744,13 @@ namespace OpenPER.Core.Monitor
                             }
                         }
                         for (int i = 0; i < remove.Count; i++) _pending.Remove(remove[i]);
+
+                        while (ready.Count < 128 && _overflowQueue.Count > 0)
+                        {
+                            string overflowPath = _overflowQueue.Dequeue();
+                            _overflowSet.Remove(overflowPath);
+                            ready.Add(overflowPath);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -641,10 +758,28 @@ namespace OpenPER.Core.Monitor
                     AppLog.Warn("Cola de análisis: " + ex.Message);
                 }
 
-                for (int i = 0; i < ready.Count; i++)
+                if (ready.Count == 1)
                 {
-                    if (!_running || _token.IsCancellationRequested) break;
-                    ScanFile(ready[i]);
+                    if (_running && !_token.IsCancellationRequested) ScanFile(ready[0]);
+                }
+                else if (ready.Count > 1)
+                {
+                    try
+                    {
+                        ParallelOptions opts = new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = 4,
+                            CancellationToken = _token
+                        };
+                        Parallel.ForEach(ready, opts, delegate(string file)
+                        {
+                            if (!_running || _token.IsCancellationRequested) return;
+                            ScanFile(file);
+                        });
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
                 }
 
                 _wake.WaitOne(350);
@@ -738,6 +873,7 @@ namespace OpenPER.Core.Monitor
         private readonly Func<AppSettings> _settings;
         private readonly CancellationToken _token;
         private readonly HashSet<string> _known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<Thread> _scanThreads = new List<Thread>();
         private readonly object _sync = new object();
         private Thread _thread;
         private volatile bool _running;
@@ -765,6 +901,15 @@ namespace OpenPER.Core.Monitor
             {
                 try { _thread.Join(TimeSpan.FromSeconds(3)); } catch { }
                 _thread = null;
+            }
+            Thread[] pending;
+            lock (_sync)
+            {
+                pending = _scanThreads.ToArray();
+            }
+            for (int i = 0; i < pending.Length; i++)
+            {
+                try { pending[i].Join(TimeSpan.FromSeconds(3)); } catch { }
             }
         }
 
@@ -836,7 +981,8 @@ namespace OpenPER.Core.Monitor
             string label = string.IsNullOrEmpty(drive.VolumeLabel) ? root : drive.VolumeLabel + " (" + root + ")";
             AppLog.Info("Unidad extraíble detectada: " + label + ". Iniciando revisión USB...");
 
-            Thread worker = new Thread(delegate()
+            Thread worker = null;
+            worker = new Thread(delegate()
             {
                 try
                 {
@@ -904,9 +1050,14 @@ namespace OpenPER.Core.Monitor
                 {
                     AppLog.Error("Análisis de unidad extraíble: " + ex.Message);
                 }
+                finally
+                {
+                    lock (_sync) { _scanThreads.Remove(worker); }
+                }
             });
             worker.IsBackground = true;
             worker.Name = "ClamGuard USB scan";
+            lock (_sync) { _scanThreads.Add(worker); }
             worker.Start();
         }
     }

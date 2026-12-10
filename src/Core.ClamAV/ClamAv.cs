@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -170,17 +171,7 @@ namespace OpenPER.Core.ClamAV
 
         public static string FormatBytes(long bytes)
         {
-            if (bytes <= 0) return "0 B";
-            string[] units = new string[] { "B", "KB", "MB", "GB" };
-            double value = bytes;
-            int unit = 0;
-            while (value >= 1024 && unit < units.Length - 1)
-            {
-                value /= 1024;
-                unit++;
-            }
-            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                value >= 10 ? "{0:0} {1}" : "{0:0.0} {1}", value, units[unit]);
+            return AppPaths.FormatBytes(bytes);
         }
 
         public static void WriteConfigs(AppSettings settings)
@@ -306,7 +297,7 @@ namespace OpenPER.Core.ClamAV
                             }
                             if (terminated) break;
                         }
-                        string text = Encoding.UTF8.GetString(response.ToArray());
+                        string text = Encoding.UTF8.GetString(response.GetBuffer(), 0, (int)response.Length);
                         return text.Replace("\0", string.Empty).Trim();
                     }
                 }
@@ -344,6 +335,7 @@ namespace OpenPER.Core.ClamAV
             {
                 using (TcpClient client = new TcpClient())
                 {
+                    client.NoDelay = true;
                     IAsyncResult ar = client.BeginConnect(IPAddress.Loopback, port, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(Math.Min(timeoutMs, 10000))) return ClamdScanResult.ErrorResult("clamd no responde");
                     client.EndConnect(ar);
@@ -355,21 +347,28 @@ namespace OpenPER.Core.ClamAV
                         byte[] command = Encoding.ASCII.GetBytes("zINSTREAM\0");
                         stream.Write(command, 0, command.Length);
 
-                        using (FileStream file = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-                            FileShare.ReadWrite | FileShare.Delete))
+                        byte[] buffer = ArrayPool<byte>.Shared.Rent(32768);
+                        try
                         {
-                            byte[] buffer = new byte[32768];
-                            byte[] length = new byte[4];
-                            int read;
-                            while ((read = file.Read(buffer, 0, buffer.Length)) > 0)
+                            using (FileStream file = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete))
                             {
-                                length[0] = (byte)((read >> 24) & 0xff);
-                                length[1] = (byte)((read >> 16) & 0xff);
-                                length[2] = (byte)((read >> 8) & 0xff);
-                                length[3] = (byte)(read & 0xff);
-                                stream.Write(length, 0, 4);
-                                stream.Write(buffer, 0, read);
+                                byte[] length = new byte[4];
+                                int read;
+                                while ((read = file.Read(buffer, 0, buffer.Length)) > 0)
+                                {
+                                    length[0] = (byte)((read >> 24) & 0xff);
+                                    length[1] = (byte)((read >> 16) & 0xff);
+                                    length[2] = (byte)((read >> 8) & 0xff);
+                                    length[3] = (byte)(read & 0xff);
+                                    stream.Write(length, 0, 4);
+                                    stream.Write(buffer, 0, read);
+                                }
                             }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(buffer);
                         }
                         stream.Write(new byte[4], 0, 4);
                         stream.Flush();
@@ -392,7 +391,8 @@ namespace OpenPER.Core.ClamAV
                             }
                             if (terminated) break;
                         }
-                        string text = Encoding.UTF8.GetString(response.ToArray()).Replace("\0", string.Empty).Trim();
+                        string text = Encoding.UTF8.GetString(response.GetBuffer(), 0, (int)response.Length)
+                            .Replace("\0", string.Empty).Trim();
                         ClamdScanResult result = new ClamdScanResult();
                         result.Raw = text;
                         int found = text.LastIndexOf(" FOUND", StringComparison.OrdinalIgnoreCase);

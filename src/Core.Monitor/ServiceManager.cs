@@ -258,17 +258,7 @@ namespace OpenPER.Core.Monitor
 
         public static bool IsAdministrator()
         {
-            try
-            {
-                System.Security.Principal.WindowsPrincipal principal =
-                    new System.Security.Principal.WindowsPrincipal(
-                        System.Security.Principal.WindowsIdentity.GetCurrent());
-                return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-            }
-            catch
-            {
-                return false;
-            }
+            return AppPaths.IsAdministrator();
         }
     }
 }

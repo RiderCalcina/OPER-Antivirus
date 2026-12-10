@@ -366,50 +366,41 @@ namespace OpenPER.Core.ClamAV
 
                     string current = pending.Pop();
                     visitedDirs++;
-                    FileInfo[] files = null;
-                    DirectoryInfo[] subdirs = null;
                     try
                     {
                         DirectoryInfo info = new DirectoryInfo(current);
-                        files = info.GetFiles();
-                        subdirs = info.GetDirectories();
+                        foreach (FileSystemInfo entry in info.EnumerateFileSystemInfos())
+                        {
+                            try
+                            {
+                                if (entry is FileInfo fi)
+                                {
+                                    if (ShouldIncludeFile(fi, scanAll, maxBytes))
+                                    {
+                                        writer.WriteLine(fi.FullName);
+                                        count++;
+                                    }
+                                    else
+                                    {
+                                        skipped++;
+                                    }
+                                }
+                                else if (entry is DirectoryInfo sub)
+                                {
+                                    if ((sub.Attributes & FileAttributes.ReparsePoint) == 0 && !IsExcluded(sub.FullName))
+                                        pending.Push(sub.FullName);
+                                }
+                            }
+                            catch
+                            {
+                                skipped++;
+                            }
+                        }
                     }
                     catch
                     {
                         skipped++;
                         continue;
-                    }
-
-                    for (int i = 0; i < files.Length; i++)
-                    {
-                        try
-                        {
-                            if (ShouldIncludeFile(files[i], scanAll, maxBytes))
-                            {
-                                writer.WriteLine(files[i].FullName);
-                                count++;
-                            }
-                            else
-                            {
-                                skipped++;
-                            }
-                        }
-                        catch
-                        {
-                            skipped++;
-                        }
-                    }
-
-                    for (int i = 0; i < subdirs.Length; i++)
-                    {
-                        try
-                        {
-                            if (!IsExcluded(subdirs[i].FullName) && !IsReparsePoint(subdirs[i].FullName))
-                                pending.Push(subdirs[i].FullName);
-                        }
-                        catch
-                        {
-                        }
                     }
 
                     if (progress != null && watch.ElapsedMilliseconds - lastReport >= 250)

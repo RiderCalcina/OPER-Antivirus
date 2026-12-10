@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -159,7 +162,15 @@ namespace OpenPER.Core.ClamAV
                     AppLog.Error(result.Message);
                     return result;
                 }
-                Log(log, LogLevel.Ok, "SHA-256 del instalador verificado: " + actualHash);
+                string sigError;
+                if (!VerifyAuthenticodeSignature(msiPath, out sigError))
+                {
+                    try { File.Delete(msiPath); } catch { }
+                    result.Message = "La verificación de firma digital (Authenticode) falló: " + sigError;
+                    AppLog.Error(result.Message);
+                    return result;
+                }
+                Log(log, LogLevel.Ok, "SHA-256 y firma Authenticode verificados: " + actualHash);
 
                 Report(progress, "Instalando ClamAV (MSI)...", 65, true);
                 Log(log, LogLevel.Info, "Ejecutando el instalador oficial de ClamAV en modo silencioso...");
@@ -273,51 +284,144 @@ namespace OpenPER.Core.ClamAV
             return arch != null && arch.IndexOf("ARM64", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static HttpClient CreateHttpClient(int timeoutSeconds)
+        {
+            SocketsHttpHandler handler = new SocketsHttpHandler();
+            handler.SslOptions.EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+            handler.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            HttpClient client = new HttpClient(handler, disposeHandler: true);
+            client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("OpenPER/" + AppPaths.ProductVersion);
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            return client;
+        }
+
         private static string HttpGet(string url)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            using (WebClient client = new WebClient())
+            using (HttpClient client = CreateHttpClient(30))
             {
-                client.Headers.Add("User-Agent", "ClamGuard/" + AppPaths.ProductVersion);
-                client.Headers.Add("Accept", "application/vnd.github+json");
-                client.Encoding = Encoding.UTF8;
-                return client.DownloadString(url);
+                return client.GetStringAsync(url).GetAwaiter().GetResult();
             }
         }
 
         private static void Download(string url, string destination, long expectedSize,
             CancellationToken token, Action<long, long> onProgress)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-            request.UserAgent = "ClamGuard/" + AppPaths.ProductVersion;
-            request.AllowAutoRedirect = true;
-            request.Timeout = 30000;
-            request.ReadWriteTimeout = 60000;
-            using (WebResponse response = request.GetResponse())
-            using (Stream input = response.GetResponseStream())
-            using (FileStream output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("URL de descarga no segura: " + url);
+
+            using (HttpClient client = CreateHttpClient(300))
+            using (HttpResponseMessage response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult())
             {
-                long total = response.ContentLength;
+                response.EnsureSuccessStatusCode();
+                long total = response.Content.Headers.ContentLength ?? 0;
                 if (total <= 0) total = expectedSize;
-                byte[] buffer = new byte[131072];
-                long received = 0;
-                DateTime last = DateTime.MinValue;
-                int read;
-                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+
+                using (Stream input = response.Content.ReadAsStreamAsync(token).GetAwaiter().GetResult())
+                using (FileStream output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    token.ThrowIfCancellationRequested();
-                    output.Write(buffer, 0, read);
-                    received += read;
-                    if (onProgress != null && (DateTime.UtcNow - last).TotalMilliseconds > 300)
+                    byte[] buffer = new byte[131072];
+                    long received = 0;
+                    DateTime last = DateTime.MinValue;
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        last = DateTime.UtcNow;
-                        onProgress(received, total);
+                        token.ThrowIfCancellationRequested();
+                        output.Write(buffer, 0, read);
+                        received += read;
+                        if (onProgress != null && (DateTime.UtcNow - last).TotalMilliseconds > 300)
+                        {
+                            last = DateTime.UtcNow;
+                            onProgress(received, total);
+                        }
                     }
+                    output.Flush();
+                    if (onProgress != null) onProgress(received, total);
                 }
-                output.Flush();
-                if (onProgress != null) onProgress(received, total);
             }
+        }
+
+        private static bool VerifyAuthenticodeSignature(string filePath, out string error)
+        {
+            error = string.Empty;
+            IntPtr pFile = IntPtr.Zero;
+            try
+            {
+                Guid action = new Guid("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+                WINTRUST_FILE_INFO fileInfo = new WINTRUST_FILE_INFO
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)),
+                    pcwszFilePath = Marshal.StringToCoTaskMemUni(filePath),
+                    hFile = IntPtr.Zero,
+                    pgKnownSubject = IntPtr.Zero
+                };
+                pFile = fileInfo.pcwszFilePath;
+
+                WINTRUST_DATA data = new WINTRUST_DATA
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
+                    dwUIChoice = 2, // WTD_UI_NONE
+                    fdwRevocationChecks = 0, // WTD_REVOKE_NONE (evita bloqueo en equipos sin salida CRL)
+                    dwUnionChoice = 1, // WTD_CHOICE_FILE
+                    pFile = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO))),
+                    dwStateAction = 1, // WTD_STATEACTION_VERIFY
+                    dwProvFlags = 0x00000080 // WTD_REVOCATION_CHECK_NONE
+                };
+                try
+                {
+                    Marshal.StructureToPtr(fileInfo, data.pFile, false);
+                    int hr = WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+                    data.dwStateAction = 2; // WTD_STATEACTION_CLOSE
+                    WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+                    if (hr == 0) return true;
+                    error = string.Format("código WinVerifyTrust 0x{0:X8}", hr);
+                    return false;
+                }
+                finally
+                {
+                    if (data.pFile != IntPtr.Zero) Marshal.FreeHGlobal(data.pFile);
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (pFile != IntPtr.Zero) Marshal.FreeCoTaskMem(pFile);
+            }
+        }
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false, CharSet = CharSet.Unicode)]
+        private static extern int WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, ref WINTRUST_DATA pWVTData);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            public IntPtr pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
         }
 
         private static string ParseDigest(string digest)

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace OpenPER.Core.Storage
 {
@@ -19,16 +21,26 @@ namespace OpenPER.Core.Storage
 
         private static string ResolveDataRoot()
         {
-            string custom = Environment.GetEnvironmentVariable("OPENPER_DATA");
-            if (!string.IsNullOrEmpty(custom))
+            // En ejecución elevada o de servicio, ignorar OPENPER_DATA salvo compilación DEBUG
+            // para evitar redirección desde variables de entorno no confiables.
+#if DEBUG
+            bool allowCustom = true;
+#else
+            bool allowCustom = !IsAdministrator();
+#endif
+            if (allowCustom)
             {
-                try
+                string custom = Environment.GetEnvironmentVariable("OPENPER_DATA");
+                if (!string.IsNullOrEmpty(custom))
                 {
-                    string full = Path.GetFullPath(custom.Trim().Trim('"'));
-                    if (!string.IsNullOrEmpty(full)) return full.TrimEnd('\\');
-                }
-                catch
-                {
+                    try
+                    {
+                        string full = Path.GetFullPath(custom.Trim().Trim('"'));
+                        if (!string.IsNullOrEmpty(full)) return full.TrimEnd('\\');
+                    }
+                    catch
+                    {
+                    }
                 }
             }
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), ProductName);
@@ -68,6 +80,38 @@ namespace OpenPER.Core.Storage
             Directory.CreateDirectory(QuarantineDir);
             Directory.CreateDirectory(DownloadsDir);
             Directory.CreateDirectory(TempDir);
+            if (IsAdministrator())
+            {
+                ApplyAdminOnlyAcl(QuarantineDir);
+                ApplyAdminOnlyAcl(DownloadsDir);
+                ApplyAdminOnlyAcl(TempDir);
+            }
+        }
+
+        public static void ApplyAdminOnlyAcl(string directoryPath)
+        {
+            if (string.IsNullOrEmpty(directoryPath)) return;
+            try
+            {
+                DirectoryInfo di = new DirectoryInfo(directoryPath);
+                if (!di.Exists) return;
+                DirectorySecurity sec = new DirectorySecurity();
+                sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    systemSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    adminsSid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                di.SetAccessControl(sec);
+            }
+            catch
+            {
+            }
         }
 
         public static bool IsValidClamAvDir(string dir, bool requireClamd)

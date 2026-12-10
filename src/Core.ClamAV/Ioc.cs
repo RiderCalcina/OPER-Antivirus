@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -39,11 +41,11 @@ namespace OpenPER.Core.ClamAV
     public static class IocStore
     {
         private static readonly Regex PatternRegex =
-            new Regex("\"pattern\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            new Regex("\"pattern\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex ConditionRegex =
-            new Regex("\\[\\s*([^\\]]+?)\\s*\\]", RegexOptions.Compiled);
+            new Regex("\\[\\s*([^\\]]+?)\\s*\\]", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex CompareRegex =
-            new Regex("^\\s*([^:]+):(.+?)\\s*=\\s*'([^']*)'\\s*$", RegexOptions.Compiled);
+            new Regex("^\\s*([^:]+):(.+?)\\s*=\\s*'([^']*)'\\s*$", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
 
         public static string IocDir
         {
@@ -140,23 +142,46 @@ namespace OpenPER.Core.ClamAV
             return result;
         }
 
+        private static HttpClient CreateIocHttpClient()
+        {
+            SocketsHttpHandler handler = new SocketsHttpHandler();
+            handler.SslOptions.EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+            handler.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            HttpClient client = new HttpClient(handler, disposeHandler: true);
+            client.Timeout = TimeSpan.FromSeconds(45);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("OpenPER/" + AppPaths.ProductVersion);
+            return client;
+        }
+
+        private static bool IsSafeFeedSegment(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            if (value.Contains("..") || value.Contains("://") || value.IndexOfAny(new char[] { '?', '#' }) >= 0)
+                return false;
+            return true;
+        }
+
         public static List<string> ResolveDownloadUrls()
         {
             List<string> urls = new List<string>();
             try
             {
-                using (WebClient wc = new WebClient())
+                using (HttpClient client = CreateIocHttpClient())
                 {
-                    wc.Encoding = Encoding.UTF8;
-                    string yaml = wc.DownloadString("https://raw.githubusercontent.com/mvt-project/mvt-indicators/main/indicators.yaml");
-                    Regex blockRegex = new Regex("github:\\s*\\n\\s*owner:\\s*(\\S+)\\s*\\n\\s*repo:\\s*(\\S+)\\s*\\n\\s*branch:\\s*(\\S+)\\s*\\n\\s*path:\\s*(\\S+)", RegexOptions.Compiled);
+                    string yaml = client.GetStringAsync("https://raw.githubusercontent.com/mvt-project/mvt-indicators/main/indicators.yaml")
+                        .GetAwaiter().GetResult();
+                    Regex blockRegex = new Regex("github:\\s*\\n\\s*owner:\\s*(\\S+)\\s*\\n\\s*repo:\\s*(\\S+)\\s*\\n\\s*branch:\\s*(\\S+)\\s*\\n\\s*path:\\s*(\\S+)",
+                        RegexOptions.Compiled, TimeSpan.FromSeconds(2));
                     MatchCollection mc = blockRegex.Matches(yaml);
                     for (int i = 0; i < mc.Count; i++)
                     {
                         string owner = mc[i].Groups[1].Value.Trim();
                         string repo = mc[i].Groups[2].Value.Trim();
                         string branch = mc[i].Groups[3].Value.Trim();
-                        string path = mc[i].Groups[4].Value.Trim();
+                        string path = mc[i].Groups[4].Value.Trim().TrimStart('/');
+                        if (!IsSafeFeedSegment(owner) || !IsSafeFeedSegment(repo) ||
+                            !IsSafeFeedSegment(branch) || !IsSafeFeedSegment(path))
+                            continue;
                         string url = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + path;
                         if (!urls.Contains(url)) urls.Add(url);
                     }
@@ -174,41 +199,64 @@ namespace OpenPER.Core.ClamAV
             return urls;
         }
 
+        private static string SafeFeedFileName(string url, int index)
+        {
+            Uri uri = new Uri(url);
+            string baseName = Path.GetFileName(uri.AbsolutePath);
+            if (string.IsNullOrEmpty(baseName)) baseName = "ioc_" + index + ".stix2";
+            if (!baseName.EndsWith(".stix2", StringComparison.OrdinalIgnoreCase) &&
+                !baseName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                baseName += ".stix2";
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(url));
+                return string.Format("{0:x2}{1:x2}{2:x2}{3:x2}_{4}", hash[0], hash[1], hash[2], hash[3], baseName);
+            }
+        }
+
         public static int DownloadAll(IProgress<IocProgress> progress, CancellationToken token, Action<LogLevel, string> log)
         {
             EnsureLayout();
             List<string> urls = ResolveDownloadUrls();
             int downloaded = 0;
             int total = urls.Count;
-            for (int i = 0; i < urls.Count; i++)
+            using (HttpClient client = CreateIocHttpClient())
             {
-                if (token.IsCancellationRequested) break;
-                Report(progress, "Descargando IOCs (" + (i + 1) + "/" + total + ")...", (int)((double)i / Math.Max(1, total) * 100), true);
-                try
+                for (int i = 0; i < urls.Count; i++)
                 {
-                    string url = urls[i];
-                    string fileName = Path.GetFileName(new Uri(url).AbsolutePath);
-                    if (string.IsNullOrEmpty(fileName)) fileName = "ioc_" + i + ".stix2";
-                    if (!fileName.EndsWith(".stix2", StringComparison.OrdinalIgnoreCase) &&
-                        !fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                        fileName += ".stix2";
-
-                    string dest = Path.Combine(IocDir, fileName);
-                    if (File.Exists(dest))
+                    if (token.IsCancellationRequested) break;
+                    Report(progress, "Descargando IOCs (" + (i + 1) + "/" + total + ")...", (int)((double)i / Math.Max(1, total) * 100), true);
+                    try
                     {
-                        try { File.Delete(dest); } catch { }
-                    }
+                        Uri uri;
+                        if (!Uri.TryCreate(urls[i], UriKind.Absolute, out uri) ||
+                            uri.Scheme != Uri.UriSchemeHttps ||
+                            !string.Equals(uri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+                            continue;
 
-                    using (WebClient wc = new WebClient())
-                    {
-                        wc.DownloadFile(url, dest);
+                        string fileName = SafeFeedFileName(urls[i], i);
+                        string dest = Path.Combine(IocDir, fileName);
+                        string tmp = dest + ".part";
+                        using (HttpResponseMessage resp = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult())
+                        {
+                            resp.EnsureSuccessStatusCode();
+                            using (Stream s = resp.Content.ReadAsStreamAsync(token).GetAwaiter().GetResult())
+                            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                                s.CopyTo(fs);
+                        }
+                        if (File.Exists(dest)) File.Delete(dest);
+                        File.Move(tmp, dest);
+                        downloaded++;
+                        Emit(log, LogLevel.Ok, "IOC descargado: " + fileName);
                     }
-                    downloaded++;
-                    Emit(log, LogLevel.Ok, "IOC descargado: " + fileName);
-                }
-                catch (Exception ex)
-                {
-                    Emit(log, LogLevel.Warn, "No se pudo descargar " + urls[i] + ": " + ex.Message);
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        Emit(log, LogLevel.Warn, "No se pudo descargar " + urls[i] + ": " + ex.Message);
+                    }
                 }
             }
             Report(progress, "Descarga de IOCs completada.", 100, false);
@@ -229,14 +277,41 @@ namespace OpenPER.Core.ClamAV
                 return matches;
             }
 
-            Dictionary<string, List<string>> byType = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, HashSet<string>> exactByType = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, List<string>> listByType = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> sourceLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < indicators.Count; i++)
             {
                 IocIndicator ind = indicators[i];
                 string key = ind.Type.ToLowerInvariant();
-                if (!byType.ContainsKey(key)) byType[key] = new List<string>();
-                if (!byType[key].Contains(ind.Value)) byType[key].Add(ind.Value);
+                HashSet<string> set;
+                if (!exactByType.TryGetValue(key, out set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    exactByType[key] = set;
+                    listByType[key] = new List<string>();
+                }
+                if (set.Add(ind.Value))
+                {
+                    listByType[key].Add(ind.Value);
+                    sourceLookup[key + "\u0001" + ind.Value] = ind.Source;
+                }
             }
+
+            bool needSha256 = exactByType.ContainsKey("file:hashes.sha256");
+            bool needMd5 = exactByType.ContainsKey("file:hashes.md5");
+            bool needSha1 = exactByType.ContainsKey("file:hashes.sha1");
+            Stopwatch reportWatch = Stopwatch.StartNew();
+            long lastReportMs = -1000;
+            Action<string, int, string> reportThrottled = delegate(string stage, int pct, string item)
+            {
+                long nowMs = reportWatch.ElapsedMilliseconds;
+                if (nowMs - lastReportMs >= 200)
+                {
+                    lastReportMs = nowMs;
+                    Report(progress, stage, pct, true, item);
+                }
+            };
 
             int step = 0;
 
@@ -252,17 +327,18 @@ namespace OpenPER.Core.ClamAV
                     try
                     {
                         string name = p.ProcessName;
-                        Report(progress, "Analizando procesos en ejecucion...", 25, true, name + " (PID " + p.Id + ")");
-                        CheckIndicator(matches, byType, "process:name", name, "Proceso: " + name + " (PID " + p.Id + ")", indicators);
+                        reportThrottled("Analizando procesos en ejecucion...", 25, name + " (PID " + p.Id + ")");
+                        CheckIndicator(matches, exactByType, listByType, sourceLookup, "process:name", name, "Proceso: " + name + " (PID " + p.Id + ")");
                         try
                         {
                             string path = p.MainModule.FileName;
-                            CheckIndicator(matches, byType, "file:path", path, "Proceso: " + name + " -> " + path, indicators);
-                            if (File.Exists(path))
+                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:path", path, "Proceso: " + name + " -> " + path);
+                            if (needSha256 && File.Exists(path))
                             {
-                                string hash = ComputeHash(path, "sha256");
-                                if (!string.IsNullOrEmpty(hash))
-                                    CheckIndicator(matches, byType, "file:hashes.sha256", hash, "Proceso: " + name + " -> " + path, indicators);
+                                string s256, m5, s1;
+                                ComputeHashesSinglePass(path, true, false, false, out s256, out m5, out s1);
+                                if (!string.IsNullOrEmpty(s256))
+                                    CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:hashes.sha256", s256, "Proceso: " + name + " -> " + path);
                             }
                         }
                         catch { }
@@ -296,34 +372,35 @@ namespace OpenPER.Core.ClamAV
                 if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
                 try
                 {
-                    IEnumerable<string> files = SafeEnumerateFiles(root);
-                    foreach (string file in files)
+                    foreach (string file in SafeEnumerateFiles(root, token))
                     {
                         if (token.IsCancellationRequested) break;
                         try
                         {
-                            Report(progress, "Analizando archivos...", 50, true, file);
+                            reportThrottled("Analizando archivos...", 50, file);
                             string name = Path.GetFileName(file);
-                            CheckIndicator(matches, byType, "file:name", name, file, indicators);
-                            CheckIndicator(matches, byType, "file:path", file, file, indicators);
+                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:name", name, file);
+                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:path", file, file);
 
-                            try
+                            if (needSha256 || needMd5 || needSha1)
                             {
-                                FileInfo fi = new FileInfo(file);
-                                if (fi.Length <= 25 * 1024 * 1024)
+                                try
                                 {
-                                    string sha256 = ComputeHash(file, "sha256");
-                                    if (!string.IsNullOrEmpty(sha256))
-                                        CheckIndicator(matches, byType, "file:hashes.sha256", sha256, file, indicators);
-                                    string md5 = ComputeHash(file, "md5");
-                                    if (!string.IsNullOrEmpty(md5))
-                                        CheckIndicator(matches, byType, "file:hashes.md5", md5, file, indicators);
-                                    string sha1 = ComputeHash(file, "sha1");
-                                    if (!string.IsNullOrEmpty(sha1))
-                                        CheckIndicator(matches, byType, "file:hashes.sha1", sha1, file, indicators);
+                                    FileInfo fi = new FileInfo(file);
+                                    if (fi.Length <= 25 * 1024 * 1024)
+                                    {
+                                        string sha256, md5, sha1;
+                                        ComputeHashesSinglePass(file, needSha256, needMd5, needSha1, out sha256, out md5, out sha1);
+                                        if (needSha256 && !string.IsNullOrEmpty(sha256))
+                                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:hashes.sha256", sha256, file);
+                                        if (needMd5 && !string.IsNullOrEmpty(md5))
+                                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:hashes.md5", md5, file);
+                                        if (needSha1 && !string.IsNullOrEmpty(sha1))
+                                            CheckIndicator(matches, exactByType, listByType, sourceLookup, "file:hashes.sha1", sha1, file);
+                                    }
                                 }
+                                catch { }
                             }
-                            catch { }
                         }
                         catch { }
                     }
@@ -339,24 +416,7 @@ namespace OpenPER.Core.ClamAV
                 if (File.Exists(hosts))
                 {
                     string content = File.ReadAllText(hosts);
-                    foreach (KeyValuePair<string, List<string>> kv in byType)
-                    {
-                        if (kv.Key == "domain-name:value" || kv.Key == "url:value")
-                        {
-                            for (int i = 0; i < kv.Value.Count; i++)
-                            {
-                                if (content.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    IocMatch m = new IocMatch();
-                                    m.Type = kv.Key;
-                                    m.Indicator = kv.Value[i];
-                                    m.Location = hosts;
-                                    m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
-                                    matches.Add(m);
-                                }
-                            }
-                        }
-                    }
+                    CheckNetworkIndicators(matches, listByType, sourceLookup, content, hosts);
                 }
             }
             catch { }
@@ -366,24 +426,7 @@ namespace OpenPER.Core.ClamAV
                 ProcessResult r = Proc.Run("ipconfig.exe", "/displaydns", null, 30000, token);
                 if (!string.IsNullOrEmpty(r.Output))
                 {
-                    foreach (KeyValuePair<string, List<string>> kv in byType)
-                    {
-                        if (kv.Key == "domain-name:value" || kv.Key == "url:value")
-                        {
-                            for (int i = 0; i < kv.Value.Count; i++)
-                            {
-                                if (r.Output.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    IocMatch m = new IocMatch();
-                                    m.Type = kv.Key;
-                                    m.Indicator = kv.Value[i];
-                                    m.Location = "Cache DNS";
-                                    m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
-                                    matches.Add(m);
-                                }
-                            }
-                        }
-                    }
+                    CheckNetworkIndicators(matches, listByType, sourceLookup, r.Output, "Cache DNS");
                 }
             }
             catch { }
@@ -410,18 +453,20 @@ namespace OpenPER.Core.ClamAV
                             {
                                 string val = key.GetValue(names[n]) as string;
                                 if (string.IsNullOrEmpty(val)) continue;
-                                foreach (KeyValuePair<string, List<string>> kv in byType)
+                                foreach (KeyValuePair<string, List<string>> kv in listByType)
                                 {
                                     for (int i = 0; i < kv.Value.Count; i++)
                                     {
-                                        if (val.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            names[n].IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                                        string ind = kv.Value[i];
+                                        if (ind.Length < 4) continue;
+                                        if (val.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            names[n].IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0)
                                         {
                                             IocMatch m = new IocMatch();
                                             m.Type = kv.Key;
-                                            m.Indicator = kv.Value[i];
+                                            m.Indicator = ind;
                                             m.Location = "Registro: " + regPaths[r] + " -> " + names[n];
-                                            m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
+                                            m.Source = LookupSource(sourceLookup, kv.Key, ind);
                                             matches.Add(m);
                                         }
                                     }
@@ -439,109 +484,194 @@ namespace OpenPER.Core.ClamAV
             return matches;
         }
 
-        private static void CheckIndicator(List<IocMatch> matches, Dictionary<string, List<string>> byType, string type, string value, string location, List<IocIndicator> indicators)
+        private static void CheckNetworkIndicators(
+            List<IocMatch> matches,
+            Dictionary<string, List<string>> listByType,
+            Dictionary<string, string> sourceLookup,
+            string content,
+            string location)
+        {
+            string[] netKeys = new string[] { "domain-name:value", "url:value" };
+            for (int k = 0; k < netKeys.Length; k++)
+            {
+                List<string> list;
+                if (!listByType.TryGetValue(netKeys[k], out list)) continue;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string ind = list[i];
+                    if (ind.Length < 4) continue;
+                    if (content.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        IocMatch m = new IocMatch();
+                        m.Type = netKeys[k];
+                        m.Indicator = ind;
+                        m.Location = location;
+                        m.Source = LookupSource(sourceLookup, netKeys[k], ind);
+                        matches.Add(m);
+                    }
+                }
+            }
+        }
+
+        private static void CheckIndicator(
+            List<IocMatch> matches,
+            Dictionary<string, HashSet<string>> exactByType,
+            Dictionary<string, List<string>> listByType,
+            Dictionary<string, string> sourceLookup,
+            string type,
+            string value,
+            string location)
         {
             if (string.IsNullOrEmpty(value)) return;
-            if (!byType.ContainsKey(type)) return;
-            List<string> list = byType[type];
+            HashSet<string> exact;
+            if (!exactByType.TryGetValue(type, out exact)) return;
+
+            if (type.IndexOf("hashes", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                string.Equals(type, "file:name", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(type, "process:name", StringComparison.OrdinalIgnoreCase))
+            {
+                if (exact.Contains(value))
+                {
+                    matches.Add(new IocMatch
+                    {
+                        Type = type,
+                        Indicator = value,
+                        Location = location,
+                        Source = LookupSource(sourceLookup, type, value)
+                    });
+                }
+                return;
+            }
+
+            List<string> list = listByType[type];
             for (int i = 0; i < list.Count; i++)
             {
                 string ind = list[i];
-                bool hit = false;
-                if (type.IndexOf("hashes") >= 0)
+                if (ind.Length < 4) continue;
+                if (value.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    hit = string.Equals(ind, value, StringComparison.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    hit = value.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                          string.Equals(value, ind, StringComparison.OrdinalIgnoreCase);
-                }
-                if (hit)
-                {
-                    IocMatch m = new IocMatch();
-                    m.Type = type;
-                    m.Indicator = ind;
-                    m.Location = location;
-                    m.Source = FindSource(indicators, type, ind);
-                    matches.Add(m);
+                    matches.Add(new IocMatch
+                    {
+                        Type = type,
+                        Indicator = ind,
+                        Location = location,
+                        Source = LookupSource(sourceLookup, type, ind)
+                    });
                 }
             }
         }
 
-        private static string FindSource(List<IocIndicator> indicators, string type, string value)
+        private static string LookupSource(Dictionary<string, string> sourceLookup, string type, string value)
         {
-            for (int i = 0; i < indicators.Count; i++)
-            {
-                if (string.Equals(indicators[i].Type, type, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(indicators[i].Value, value, StringComparison.OrdinalIgnoreCase))
-                    return indicators[i].Source;
-            }
-            return string.Empty;
+            string source;
+            return sourceLookup.TryGetValue(type.ToLowerInvariant() + "\u0001" + value, out source)
+                ? source
+                : string.Empty;
         }
 
-        private static IEnumerable<string> SafeEnumerateFiles(string root)
+        private static IEnumerable<string> SafeEnumerateFiles(string root, CancellationToken token)
         {
-            List<string> result = new List<string>();
-            try
+            Stack<string> dirs = new Stack<string>();
+            dirs.Push(root);
+            while (dirs.Count > 0)
             {
-                Stack<string> dirs = new Stack<string>();
-                dirs.Push(root);
-                while (dirs.Count > 0)
+                if (token.IsCancellationRequested) yield break;
+                string current = dirs.Pop();
+
+                IEnumerator<FileSystemInfo> it = null;
+                try
                 {
-                    string current = dirs.Pop();
-                    try
+                    it = new DirectoryInfo(current).EnumerateFileSystemInfos().GetEnumerator();
+                }
+                catch
+                {
+                    continue;
+                }
+
+                using (it)
+                {
+                    while (true)
                     {
-                        string[] files = Directory.GetFiles(current);
-                        for (int i = 0; i < files.Length; i++) result.Add(files[i]);
-                    }
-                    catch { }
-                    try
-                    {
-                        string[] sub = Directory.GetDirectories(current);
-                        for (int i = 0; i < sub.Length; i++)
+                        if (token.IsCancellationRequested) yield break;
+                        FileSystemInfo entry;
+                        try
+                        {
+                            if (!it.MoveNext()) break;
+                            entry = it.Current;
+                        }
+                        catch
+                        {
+                            break;
+                        }
+
+                        if (entry is FileInfo)
+                        {
+                            yield return entry.FullName;
+                        }
+                        else if (entry is DirectoryInfo sub)
                         {
                             try
                             {
-                                FileAttributes attrs = File.GetAttributes(sub[i]);
-                                if ((attrs & FileAttributes.ReparsePoint) == 0)
-                                    dirs.Push(sub[i]);
+                                if ((sub.Attributes & FileAttributes.ReparsePoint) == 0)
+                                    dirs.Push(sub.FullName);
                             }
                             catch { }
                         }
                     }
-                    catch { }
                 }
             }
-            catch { }
-            return result;
         }
 
-        private static string ComputeHash(string path, string algo)
+        private static void ComputeHashesSinglePass(
+            string path,
+            bool needSha256,
+            bool needMd5,
+            bool needSha1,
+            out string sha256Hex,
+            out string md5Hex,
+            out string sha1Hex)
         {
+            sha256Hex = null;
+            md5Hex = null;
+            sha1Hex = null;
+            if (!needSha256 && !needMd5 && !needSha1) return;
+
+            IncrementalHash inc256 = needSha256 ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+            IncrementalHash incMd5 = needMd5 ? IncrementalHash.CreateHash(HashAlgorithmName.MD5) : null;
+            IncrementalHash incSha1 = needSha1 ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1) : null;
             try
             {
-                using (FileStream fs = File.OpenRead(path))
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    byte[] hash;
-                    if (algo == "md5")
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        using (MD5 md5 = MD5.Create()) hash = md5.ComputeHash(fs);
+                        if (inc256 != null) inc256.AppendData(buffer, 0, read);
+                        if (incMd5 != null) incMd5.AppendData(buffer, 0, read);
+                        if (incSha1 != null) incSha1.AppendData(buffer, 0, read);
                     }
-                    else if (algo == "sha1")
-                    {
-                        using (SHA1 sha1 = SHA1.Create()) hash = sha1.ComputeHash(fs);
-                    }
-                    else
-                    {
-                        using (SHA256 sha256 = SHA256.Create()) hash = sha256.ComputeHash(fs);
-                    }
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
-                    return sb.ToString();
                 }
+                if (inc256 != null) sha256Hex = ToHex(inc256.GetHashAndReset());
+                if (incMd5 != null) md5Hex = ToHex(incMd5.GetHashAndReset());
+                if (incSha1 != null) sha1Hex = ToHex(incSha1.GetHashAndReset());
             }
-            catch { return null; }
+            catch
+            {
+            }
+            finally
+            {
+                if (inc256 != null) inc256.Dispose();
+                if (incMd5 != null) incMd5.Dispose();
+                if (incSha1 != null) incSha1.Dispose();
+            }
+        }
+
+        private static string ToHex(byte[] bytes)
+        {
+            StringBuilder sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2"));
+            return sb.ToString();
         }
 
         private static void Report(IProgress<IocProgress> progress, string stage, int percent, bool indeterminate)

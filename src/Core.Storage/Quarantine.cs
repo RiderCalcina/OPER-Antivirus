@@ -75,7 +75,7 @@ namespace OpenPER.Core.Storage
                         {
                             DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(QuarantineEntry));
                             QuarantineEntry entry = (QuarantineEntry)ser.ReadObject(fs);
-                            if (entry != null && !string.IsNullOrEmpty(entry.Id) &&
+                            if (entry != null && IsValidEntryId(entry.Id) &&
                                 File.Exists(PayloadPath(entry.Id)))
                                 result.Add(entry);
                         }
@@ -112,7 +112,6 @@ namespace OpenPER.Core.Storage
 
             Mutex mutex = null;
             bool locked = false;
-            string payloadTemp = null;
             string payload = null;
             try
             {
@@ -137,28 +136,10 @@ namespace OpenPER.Core.Storage
 
                 string id = Guid.NewGuid().ToString("N");
                 payload = PayloadPath(id);
-                payloadTemp = payload + ".tmp";
 
-                byte[] key = GetKey();
-                byte[] iv;
+                byte[] masterKey = GetKey();
                 byte[] hash;
-                EncryptFile(filePath, payloadTemp, key, out iv, out hash);
-
-                using (FileStream output = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    output.Write(new byte[] { (byte)'C', (byte)'G', (byte)'Q', (byte)'1' }, 0, MagicLength);
-                    output.Write(iv, 0, iv.Length);
-                    byte[] mac = ComputeMac(payloadTemp, iv, key);
-                    output.Write(mac, 0, mac.Length);
-                    using (FileStream encrypted = File.OpenRead(payloadTemp))
-                    {
-                        byte[] buffer = new byte[65536];
-                        int read;
-                        while ((read = encrypted.Read(buffer, 0, buffer.Length)) > 0)
-                            output.Write(buffer, 0, read);
-                    }
-                }
-                TryDeleteFile(payloadTemp);
+                EncryptPayloadSinglePass(filePath, payload, masterKey, out hash);
 
                 QuarantineEntry entry = new QuarantineEntry();
                 entry.Id = id;
@@ -187,7 +168,6 @@ namespace OpenPER.Core.Storage
                 result.Error = "No se pudo mover a cuarentena: " + ex.Message;
                 AppLog.Error(result.Error);
                 try { if (payload != null && File.Exists(payload)) File.Delete(payload); } catch { }
-                try { if (payloadTemp != null && File.Exists(payloadTemp)) File.Delete(payloadTemp); } catch { }
                 return result;
             }
             finally
@@ -200,7 +180,7 @@ namespace OpenPER.Core.Storage
         public static bool Restore(QuarantineEntry entry, bool overwrite, out string error)
         {
             error = string.Empty;
-            if (entry == null) { error = "Entrada no válida."; return false; }
+            if (entry == null || !IsValidEntryId(entry.Id)) { error = "Entrada no válida."; return false; }
             Mutex mutex = null;
             bool locked = false;
             string temp = null;
@@ -263,7 +243,7 @@ namespace OpenPER.Core.Storage
         public static bool DeleteEntry(QuarantineEntry entry, out string error)
         {
             error = string.Empty;
-            if (entry == null) { error = "Entrada no válida."; return false; }
+            if (entry == null || !IsValidEntryId(entry.Id)) { error = "Entrada no válida."; return false; }
             Mutex mutex = null;
             bool locked = false;
             try
@@ -344,6 +324,18 @@ namespace OpenPER.Core.Storage
             }
         }
 
+        private static bool IsValidEntryId(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id.Length > 64) return false;
+            for (int i = 0; i < id.Length; i++)
+            {
+                char c = id[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         private static string PayloadPath(string id) { return Path.Combine(AppPaths.QuarantineDir, id + ".qtn"); }
         private static string EntryPath(string id) { return Path.Combine(AppPaths.QuarantineDir, id + ".json"); }
 
@@ -382,73 +374,132 @@ namespace OpenPER.Core.Storage
             }
         }
 
-        private static void EncryptFile(string source, string destination, byte[] key, out byte[] iv, out byte[] hash)
+        private static void DeriveSubKeys(byte[] masterKey, out byte[] encKey, out byte[] macKey)
         {
-            iv = new byte[IvLength];
+            encKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, 32, Entropy,
+                Encoding.UTF8.GetBytes("OpenPER.Quarantine.Enc.v2"));
+            macKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, 32, Entropy,
+                Encoding.UTF8.GetBytes("OpenPER.Quarantine.Mac.v2"));
+        }
+
+        private static void EncryptPayloadSinglePass(string source, string destination, byte[] masterKey, out byte[] sha256Hash)
+        {
+            byte[] iv = new byte[IvLength];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
                 rng.GetBytes(iv);
 
-            using (Aes aes = Aes.Create())
-            {
-                aes.KeySize = 256;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                aes.Key = key;
-                aes.IV = iv;
+            byte[] encKey;
+            byte[] macKey;
+            DeriveSubKeys(masterKey, out encKey, out macKey);
 
+            using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                // Cabecera CGQ2: magic (4) + IV (16) + MAC reservado (32)
+                output.Write(new byte[] { (byte)'C', (byte)'G', (byte)'Q', (byte)'2' }, 0, MagicLength);
+                output.Write(iv, 0, iv.Length);
+                byte[] placeholderMac = new byte[MacLength];
+                output.Write(placeholderMac, 0, placeholderMac.Length);
+
+                using (HMACSHA256 hmac = new HMACSHA256(macKey))
+                using (Aes aes = Aes.Create())
                 using (SHA256 sha = SHA256.Create())
-                using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                using (FileStream output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (CryptoStream crypto = new CryptoStream(output, aes.CreateEncryptor(), CryptoStreamMode.Write))
                 {
-                    byte[] buffer = new byte[65536];
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    hmac.TransformBlock(iv, 0, iv.Length, null, 0);
+                    aes.KeySize = 256;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.PKCS7;
+                    aes.Key = encKey;
+                    aes.IV = iv;
+
+                    using (MacTeeStream tee = new MacTeeStream(output, hmac))
+                    using (CryptoStream crypto = new CryptoStream(tee, aes.CreateEncryptor(), CryptoStreamMode.Write, leaveOpen: true))
+                    using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
                     {
-                        sha.TransformBlock(buffer, 0, read, null, 0);
-                        crypto.Write(buffer, 0, read);
+                        byte[] buffer = new byte[65536];
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            sha.TransformBlock(buffer, 0, read, null, 0);
+                            crypto.Write(buffer, 0, read);
+                        }
+                        crypto.FlushFinalBlock();
+                        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                        sha256Hash = sha.Hash;
                     }
-                    sha.TransformFinalBlock(new byte[0], 0, 0);
-                    hash = sha.Hash;
+
+                    hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                    output.Seek(MagicLength + IvLength, SeekOrigin.Begin);
+                    output.Write(hmac.Hash, 0, MacLength);
+                    output.Flush();
                 }
             }
         }
 
-        private static byte[] ComputeMac(string encryptedFile, byte[] iv, byte[] key)
+        private sealed class MacTeeStream : Stream
         {
-            using (HMACSHA256 hmac = new HMACSHA256(key))
+            private readonly Stream _inner;
+            private readonly HMACSHA256 _hmac;
+
+            public MacTeeStream(Stream inner, HMACSHA256 hmac)
             {
-                hmac.TransformBlock(iv, 0, iv.Length, null, 0);
-                using (FileStream input = File.OpenRead(encryptedFile))
-                {
-                    byte[] buffer = new byte[65536];
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
-                        hmac.TransformBlock(buffer, 0, read, null, 0);
-                }
-                hmac.TransformFinalBlock(new byte[0], 0, 0);
-                return hmac.Hash;
+                _inner = inner;
+                _hmac = hmac;
+            }
+
+            public override bool CanRead { get { return false; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return true; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position
+            {
+                get { throw new NotSupportedException(); }
+                set { throw new NotSupportedException(); }
+            }
+            public override void Flush() { _inner.Flush(); }
+            public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (count <= 0) return;
+                _hmac.TransformBlock(buffer, offset, count, null, 0);
+                _inner.Write(buffer, offset, count);
             }
         }
 
-        private static string DecryptFile(string payload, string destination, byte[] key)
+        private static string DecryptFile(string payload, string destination, byte[] masterKey)
         {
             using (FileStream input = new FileStream(payload, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 byte[] header = new byte[MagicLength + IvLength + MacLength];
                 if (input.Length < header.Length) throw new InvalidDataException("Archivo de cuarentena truncado.");
                 int readHeader = input.Read(header, 0, header.Length);
-                if (readHeader != header.Length ||
-                    header[0] != 'C' || header[1] != 'G' || header[2] != 'Q' || header[3] != '1')
+                bool isV1 = readHeader == header.Length &&
+                    header[0] == 'C' && header[1] == 'G' && header[2] == 'Q' && header[3] == '1';
+                bool isV2 = readHeader == header.Length &&
+                    header[0] == 'C' && header[1] == 'G' && header[2] == 'Q' && header[3] == '2';
+                if (!isV1 && !isV2)
                     throw new InvalidDataException("Formato de cuarentena desconocido.");
+
+                byte[] encKey;
+                byte[] macKey;
+                if (isV2)
+                {
+                    DeriveSubKeys(masterKey, out encKey, out macKey);
+                }
+                else
+                {
+                    encKey = masterKey;
+                    macKey = masterKey;
+                }
 
                 byte[] iv = new byte[IvLength];
                 byte[] expectedMac = new byte[MacLength];
                 Array.Copy(header, MagicLength, iv, 0, IvLength);
                 Array.Copy(header, MagicLength + IvLength, expectedMac, 0, MacLength);
 
-                using (HMACSHA256 hmac = new HMACSHA256(key))
+                using (HMACSHA256 hmac = new HMACSHA256(macKey))
                 {
                     hmac.TransformBlock(iv, 0, iv.Length, null, 0);
                     byte[] buffer = new byte[65536];
@@ -466,7 +517,7 @@ namespace OpenPER.Core.Storage
                     aes.KeySize = 256;
                     aes.Mode = CipherMode.CBC;
                     aes.Padding = PaddingMode.PKCS7;
-                    using (ICryptoTransform decryptor = aes.CreateDecryptor(key, iv))
+                    using (ICryptoTransform decryptor = aes.CreateDecryptor(encKey, iv))
                     using (SHA256 sha = SHA256.Create())
                     using (CryptoStream crypto = new CryptoStream(input, decryptor, CryptoStreamMode.Read))
                     using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))

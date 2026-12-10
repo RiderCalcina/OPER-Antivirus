@@ -24,30 +24,14 @@ namespace OpenPER.Core.Monitor
         /// <summary>Marca interna para evitar bucles de elevación.</summary>
         public const string RetrySwitch = "--elevated";
 
-        public static bool IsElevated
-        {
-            get
-            {
-                try
-                {
-                    using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
-                    {
-                        WindowsPrincipal principal = new WindowsPrincipal(identity);
-                        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-                    }
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-        }
+        public static bool IsElevated { get { return AppPaths.IsAdministrator(); } }
 
         /// <summary>
-        /// Indica si se debe omitir la solicitud de UAC (solo para pruebas).
+        /// Indica si se debe omitir la solicitud de UAC (solo para pruebas en modo DEBUG).
         /// </summary>
         public static bool IsDisabled(string[] args)
         {
+#if DEBUG
             string value = null;
             try { value = Environment.GetEnvironmentVariable(DisableVariable); } catch { }
             if (!string.IsNullOrEmpty(value) &&
@@ -62,6 +46,7 @@ namespace OpenPER.Core.Monitor
                         return true;
                 }
             }
+#endif
             return false;
         }
 

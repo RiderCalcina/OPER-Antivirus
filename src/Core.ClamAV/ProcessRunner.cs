@@ -70,6 +70,16 @@ namespace OpenPER.Core.ClamAV
             return RunStreaming(exe, arguments, workingDirectory, timeoutMs, token, null, null);
         }
 
+        public static ProcessResult RunArgs(
+            string exe,
+            IEnumerable<string> argumentList,
+            string workingDirectory,
+            int timeoutMs,
+            CancellationToken token)
+        {
+            return RunStreamingCore(exe, null, argumentList, workingDirectory, timeoutMs, token, null, null);
+        }
+
         /// <summary>
         /// Ejecuta un proceso sin ventana y captura la salida línea a línea.
         /// Se consideran fin de línea tanto LF como CR (freshclam usa CR para el progreso).
@@ -83,10 +93,23 @@ namespace OpenPER.Core.ClamAV
             Action<string, bool> onLine,
             IDictionary<string, string> environment)
         {
+            return RunStreamingCore(exe, arguments, null, workingDirectory, timeoutMs, token, onLine, environment);
+        }
+
+        private static ProcessResult RunStreamingCore(
+            string exe,
+            string arguments,
+            IEnumerable<string> argumentList,
+            string workingDirectory,
+            int timeoutMs,
+            CancellationToken token,
+            Action<string, bool> onLine,
+            IDictionary<string, string> environment)
+        {
             ProcessResult result = new ProcessResult();
             Stopwatch watch = Stopwatch.StartNew();
-            List<string> output = new List<string>();
-            List<string> errors = new List<string>();
+            Queue<string> output = new Queue<string>(MaxTailLines);
+            Queue<string> errors = new Queue<string>(MaxTailLines);
             object sync = new object();
 
             Process process = new Process();
@@ -96,7 +119,15 @@ namespace OpenPER.Core.ClamAV
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = exe;
-                psi.Arguments = arguments;
+                if (argumentList != null)
+                {
+                    foreach (string arg in argumentList)
+                        psi.ArgumentList.Add(arg ?? string.Empty);
+                }
+                else
+                {
+                    psi.Arguments = arguments ?? string.Empty;
+                }
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
@@ -150,8 +181,8 @@ namespace OpenPER.Core.ClamAV
                 result.ExitCode = -1;
                 lock (sync)
                 {
-                    if (errors.Count >= MaxTailLines) errors.RemoveAt(0);
-                    errors.Add(ex.Message);
+                    if (errors.Count >= MaxTailLines) errors.Dequeue();
+                    errors.Enqueue(ex.Message);
                 }
                 if (onLine != null)
                 {
@@ -175,7 +206,7 @@ namespace OpenPER.Core.ClamAV
         }
 
         private static void ReadLines(Stream stream, bool isError, Action<string, bool> onLine,
-            List<string> tail, object sync)
+            Queue<string> tail, object sync)
         {
             try
             {
@@ -185,26 +216,25 @@ namespace OpenPER.Core.ClamAV
                 {
                     int read = stream.Read(buffer, 0, buffer.Length);
                     if (read <= 0) break;
+                    int segStart = 0;
                     for (int i = 0; i < read; i++)
                     {
                         byte value = buffer[i];
                         if (value == (byte)'\n' || value == (byte)'\r')
                         {
+                            int segLen = i - segStart;
+                            if (segLen > 0) AppendSegment(pending, buffer, segStart, segLen, isError, onLine, tail, sync);
                             if (pending.Length > 0)
                             {
                                 Emit(pending, isError, onLine, tail, sync);
                                 pending.SetLength(0);
                             }
+                            segStart = i + 1;
                         }
-                        else
-                        {
-                            pending.WriteByte(value);
-                            if (pending.Length >= MaxLineBytes)
-                            {
-                                Emit(pending, isError, onLine, tail, sync);
-                                pending.SetLength(0);
-                            }
-                        }
+                    }
+                    if (segStart < read)
+                    {
+                        AppendSegment(pending, buffer, segStart, read - segStart, isError, onLine, tail, sync);
                     }
                 }
                 if (pending.Length > 0) Emit(pending, isError, onLine, tail, sync);
@@ -214,16 +244,37 @@ namespace OpenPER.Core.ClamAV
             }
         }
 
+        private static void AppendSegment(MemoryStream pending, byte[] buffer, int offset, int count,
+            bool isError, Action<string, bool> onLine, Queue<string> tail, object sync)
+        {
+            while (count > 0)
+            {
+                int space = MaxLineBytes - (int)pending.Length;
+                int chunk = Math.Min(count, Math.Max(0, space));
+                if (chunk > 0)
+                {
+                    pending.Write(buffer, offset, chunk);
+                    offset += chunk;
+                    count -= chunk;
+                }
+                if (pending.Length >= MaxLineBytes)
+                {
+                    Emit(pending, isError, onLine, tail, sync);
+                    pending.SetLength(0);
+                }
+            }
+        }
+
         private static void Emit(MemoryStream pending, bool isError, Action<string, bool> onLine,
-            List<string> tail, object sync)
+            Queue<string> tail, object sync)
         {
             string text = Encoding.UTF8.GetString(pending.GetBuffer(), 0, (int)pending.Length);
             text = text.TrimEnd();
             if (text.Length > 2000) text = text.Substring(0, 2000) + "...";
             lock (sync)
             {
-                if (tail.Count >= MaxTailLines) tail.RemoveAt(0);
-                tail.Add(text);
+                if (tail.Count >= MaxTailLines) tail.Dequeue();
+                tail.Enqueue(text);
             }
             if (onLine != null)
             {
@@ -235,7 +286,7 @@ namespace OpenPER.Core.ClamAV
         {
             try
             {
-                if (process != null && !process.HasExited) process.Kill();
+                if (process != null && !process.HasExited) process.Kill(true);
             }
             catch
             {

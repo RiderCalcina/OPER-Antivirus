@@ -88,6 +88,8 @@ namespace OpenPER.UI.Retro
         private readonly List<string> _customFolders = new List<string>();
         private readonly List<CheckBox> _tileCheckBoxes = new List<CheckBox>();
         private readonly List<Image> _ownedImages = new List<Image>();
+        private readonly Dictionary<RetroIconKind, Bitmap> _driveIconCache = new Dictionary<RetroIconKind, Bitmap>();
+        private static readonly Font TileLabelFont = new Font("Tahoma", 7.75f);
 
         // Barra superior carmesí
         private Label _lblBannerUpdated;
@@ -1839,7 +1841,12 @@ namespace OpenPER.UI.Retro
         private void LoadDrivesForCurrentView()
         {
             _flowDrives.SuspendLayout();
-            _flowDrives.Controls.Clear();
+            while (_flowDrives.Controls.Count > 0)
+            {
+                Control old = _flowDrives.Controls[0];
+                _flowDrives.Controls.RemoveAt(0);
+                try { old.Dispose(); } catch { }
+            }
             _tileCheckBoxes.Clear();
 
             List<TargetItem> items = new List<TargetItem>();
@@ -1960,8 +1967,12 @@ namespace OpenPER.UI.Retro
             };
             chk.CheckedChanged += delegate { UpdateSelectedTargetsSummary(); };
 
-            Bitmap bmp = RetroArt.CreateDriveBitmap(item.IconKind, 36);
-            _ownedImages.Add(bmp);
+            Bitmap bmp;
+            if (!_driveIconCache.TryGetValue(item.IconKind, out bmp) || bmp == null)
+            {
+                bmp = RetroArt.CreateDriveBitmap(item.IconKind, 36);
+                _driveIconCache[item.IconKind] = bmp;
+            }
             PictureBox pic = new PictureBox
             {
                 Image = bmp,
@@ -1979,7 +1990,7 @@ namespace OpenPER.UI.Retro
                 BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.TopCenter,
                 AutoEllipsis = true,
-                Font = new Font("Tahoma", 7.75f),
+                Font = TileLabelFont,
                 Cursor = Cursors.Hand
             };
 
@@ -2079,7 +2090,7 @@ namespace OpenPER.UI.Retro
             SaveScanOptions();
             SetBusyState(true);
 
-            _operationCts = new CancellationTokenSource();
+            ResetOperationCts();
             _progressScan.Style = ProgressBarStyle.Marquee;
             _lblCountScanned.Text = "Archivos: 0";
             _lblCountInfected.Text = "Infectados: 0";
@@ -2194,9 +2205,9 @@ namespace OpenPER.UI.Retro
         {
             if (_isBusy) return;
             SetBusyState(true);
-            _operationCts = new CancellationTokenSource();
+            ResetOperationCts();
             _progressUpdate.Style = ProgressBarStyle.Marquee;
-            _lstUpdateLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  Conectando para buscar nuevas vacunas...");
+            AppendBoundedLogLine(_lstUpdateLog, DateTime.Now.ToString("HH:mm:ss") + "  Conectando para buscar nuevas vacunas...");
 
             UpdateResult upd = await Task.Run(() => ClamAv.RunFreshclam(_settings, _operationCts.Token, line =>
             {
@@ -2204,15 +2215,14 @@ namespace OpenPER.UI.Retro
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        _lstUpdateLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + line);
-                        _lstUpdateLog.TopIndex = Math.Max(0, _lstUpdateLog.Items.Count - 1);
+                        AppendBoundedLogLine(_lstUpdateLog, DateTime.Now.ToString("HH:mm:ss") + "  " + line);
                     }));
                 }
             }));
 
             _progressUpdate.Style = ProgressBarStyle.Blocks;
             _progressUpdate.Value = upd.Success ? 100 : 0;
-            _lstUpdateLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + upd.Message);
+            AppendBoundedLogLine(_lstUpdateLog, DateTime.Now.ToString("HH:mm:ss") + "  " + upd.Message);
             SetBusyState(false);
             await RefreshEnvironmentStatusAsync();
         }
@@ -2221,7 +2231,7 @@ namespace OpenPER.UI.Retro
         {
             if (_isBusy) return;
             SetBusyState(true);
-            _operationCts = new CancellationTokenSource();
+            ResetOperationCts();
             _progressUpdate.Style = ProgressBarStyle.Marquee;
             var prog = new Progress<InstallProgress>(p =>
             {
@@ -2230,8 +2240,7 @@ namespace OpenPER.UI.Retro
                     _progressUpdate.Style = ProgressBarStyle.Blocks;
                     _progressUpdate.Value = Math.Max(0, Math.Min(100, p.Percent));
                 }
-                _lstUpdateLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + p.Stage);
-                _lstUpdateLog.TopIndex = Math.Max(0, _lstUpdateLog.Items.Count - 1);
+                AppendBoundedLogLine(_lstUpdateLog, DateTime.Now.ToString("HH:mm:ss") + "  " + p.Stage);
             });
 
             InstallResult res = await Task.Run(() => ClamInstaller.Install(_settings, prog, _operationCts.Token, (lvl, msg) =>
@@ -2240,8 +2249,7 @@ namespace OpenPER.UI.Retro
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        _lstUpdateLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + msg);
-                        _lstUpdateLog.TopIndex = Math.Max(0, _lstUpdateLog.Items.Count - 1);
+                        AppendBoundedLogLine(_lstUpdateLog, DateTime.Now.ToString("HH:mm:ss") + "  " + msg);
                     }));
                 }
             }));
@@ -2443,12 +2451,37 @@ namespace OpenPER.UI.Retro
             _gridThreats.Rows.Add(DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss"), sig, path, action);
         }
 
+        private void ResetOperationCts()
+        {
+            if (_operationCts != null)
+            {
+                try { _operationCts.Dispose(); } catch { }
+                _operationCts = null;
+            }
+            _operationCts = new CancellationTokenSource();
+        }
+
+        private static void AppendBoundedLogLine(ListBox listBox, string line, int maxItems = 2000)
+        {
+            listBox.BeginUpdate();
+            try
+            {
+                while (listBox.Items.Count >= maxItems)
+                    listBox.Items.RemoveAt(0);
+                listBox.Items.Add(line);
+                listBox.TopIndex = Math.Max(0, listBox.Items.Count - 1);
+            }
+            finally
+            {
+                listBox.EndUpdate();
+            }
+        }
+
         private void AppendLog(string message)
         {
             if (IsDisposed || string.IsNullOrEmpty(message)) return;
             if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLog), message); return; }
-            _lstScanLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + message);
-            _lstScanLog.TopIndex = Math.Max(0, _lstScanLog.Items.Count - 1);
+            AppendBoundedLogLine(_lstScanLog, DateTime.Now.ToString("HH:mm:ss") + "  " + message);
         }
 
         private void SetBusyState(bool busy)
@@ -2679,7 +2712,7 @@ namespace OpenPER.UI.Retro
 
         private void PollResidentUsbEvents()
         {
-            if (IsDisposed) return;
+            if (IsDisposed || !_residentRunning) return;
             try
             {
                 if (!File.Exists(AppPaths.StateFile)) return;
@@ -2772,7 +2805,7 @@ namespace OpenPER.UI.Retro
         {
             if (_isBusy || roots == null || roots.Count == 0) return;
             SetBusyState(true);
-            _operationCts = new CancellationTokenSource();
+            ResetOperationCts();
             string joined = string.Join(", ", roots);
             if (_settings.NotifyUsbEvents && _trayIcon != null)
             {
@@ -2879,7 +2912,7 @@ namespace OpenPER.UI.Retro
             }
 
             SetBusyState(true);
-            _operationCts = new CancellationTokenSource();
+            ResetOperationCts();
             _lblScanStatus.Text = "Recuperando archivos ocultos en USB...";
             try
             {
@@ -2960,6 +2993,16 @@ namespace OpenPER.UI.Retro
                 try { _trayBaseIcon.Dispose(); } catch { }
                 _trayBaseIcon = null;
             }
+            if (_operationCts != null)
+            {
+                try { _operationCts.Dispose(); } catch { }
+                _operationCts = null;
+            }
+            foreach (Bitmap cached in _driveIconCache.Values)
+            {
+                try { if (cached != null) cached.Dispose(); } catch { }
+            }
+            _driveIconCache.Clear();
             foreach (Image img in _ownedImages)
             {
                 try { img.Dispose(); } catch { }

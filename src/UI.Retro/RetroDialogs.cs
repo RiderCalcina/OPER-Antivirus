@@ -550,10 +550,20 @@ namespace OpenPER.UI.Retro
 
         private void AddLog(string msg)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || string.IsNullOrEmpty(msg)) return;
             if (InvokeRequired) { BeginInvoke(new Action<string>(AddLog), msg); return; }
-            _lstLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + msg);
-            _lstLog.TopIndex = Math.Max(0, _lstLog.Items.Count - 1);
+            _lstLog.BeginUpdate();
+            try
+            {
+                while (_lstLog.Items.Count >= 2000)
+                    _lstLog.Items.RemoveAt(0);
+                _lstLog.Items.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + msg);
+                _lstLog.TopIndex = Math.Max(0, _lstLog.Items.Count - 1);
+            }
+            finally
+            {
+                _lstLog.EndUpdate();
+            }
         }
 
         private async Task RunUpdateAsync()

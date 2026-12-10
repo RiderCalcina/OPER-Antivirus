@@ -12,26 +12,21 @@ namespace OpenPER.Core.ClamAV
         {
             get { return Path.Combine(AppPaths.DataDir, "firewall-state.txt"); }
         }
-        public static bool IsElevated
+
+        private static string NetshExe
         {
-            get
-            {
-                try
-                {
-                    using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
-                        return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-                }
-                catch { return false; }
-            }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "netsh.exe"); }
         }
-        public static bool RunNetsh(string arguments, out string output, out string error)
+
+        public static bool IsElevated { get { return AppPaths.IsAdministrator(); } }
+
+        public static bool RunNetshArgs(out string output, out string error, params string[] arguments)
         {
             output = string.Empty;
             error = string.Empty;
             try
             {
-                string cmdArgs = "/c chcp 65001 >nul & netsh " + arguments;
-                ProcessResult r = Proc.Run("cmd.exe", cmdArgs, null, 60000, System.Threading.CancellationToken.None);
+                ProcessResult r = Proc.RunArgs(NetshExe, arguments, null, 60000, System.Threading.CancellationToken.None);
                 output = r.Output;
                 error = r.Error;
                 return r.ExitCode == 0;
@@ -46,7 +41,7 @@ namespace OpenPER.Core.ClamAV
         public static string GetStatus()
         {
             string output, error;
-            if (RunNetsh("advfirewall show allprofiles", out output, out error))
+            if (RunNetshArgs(out output, out error, "advfirewall", "show", "allprofiles"))
                 return output;
             return "Error: " + error;
         }
@@ -59,84 +54,132 @@ namespace OpenPER.Core.ClamAV
                 error = "Se necesitan permisos de administrador para cambiar el cortafuegos.";
                 return false;
             }
-            if (mode == "allowall")
+            string normalized = (mode ?? string.Empty).Trim().ToLowerInvariant();
+            if (normalized != "allowall" && normalized != "blockall" && normalized != "active")
+            {
+                error = "Modo de firewall no válido. Usa: status, active, allowall o blockall.";
+                return false;
+            }
+
+            if (normalized == "allowall")
             {
                 FirewallState.RestoreEnabledRules();
                 string o, e;
-                if (!RunNetsh("advfirewall set allprofiles state off", out o, out e)) { error = e; return false; }
-                RunNetsh("advfirewall firewall set rule all new enable=yes", out o, out e);
+                if (!RunNetshArgs(out o, out e, "advfirewall", "set", "allprofiles", "state", "off"))
+                {
+                    error = string.IsNullOrEmpty(e) ? o : e;
+                    return false;
+                }
                 return true;
             }
-            if (mode == "blockall")
+            if (normalized == "blockall")
             {
                 string o, e;
-                if (!RunNetsh("advfirewall set allprofiles state on", out o, out e)) { error = e; return false; }
-                if (!RunNetsh("advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound", out o, out e)) { error = e; return false; }
+                if (!RunNetshArgs(out o, out e, "advfirewall", "set", "allprofiles", "state", "on"))
+                {
+                    error = string.IsNullOrEmpty(e) ? o : e;
+                    return false;
+                }
+                if (!RunNetshArgs(out o, out e, "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"))
+                {
+                    error = string.IsNullOrEmpty(e) ? o : e;
+                    return false;
+                }
                 FirewallState.SaveEnabledRules();
                 // Deshabilitar reglas existentes para que el bloqueo sea efectivo (estilo TinyWall)
-                RunNetsh("advfirewall firewall set rule all new enable=no", out o, out e);
+                RunNetshArgs(out o, out e, "advfirewall", "firewall", "set", "rule", "all", "new", "enable=no");
                 return true;
             }
-            // active (default): block inbound, allow outbound
+
+            // active: bloquear entrantes, permitir salientes y restaurar solo reglas previas guardadas
             {
                 FirewallState.RestoreEnabledRules();
                 string o, e;
-                if (!RunNetsh("advfirewall set allprofiles state on", out o, out e)) { error = e; return false; }
-                if (!RunNetsh("advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound", out o, out e)) { error = e; return false; }
-                // Rehabilitar reglas existentes
-                RunNetsh("advfirewall firewall set rule all new enable=yes", out o, out e);
+                if (!RunNetshArgs(out o, out e, "advfirewall", "set", "allprofiles", "state", "on"))
+                {
+                    error = string.IsNullOrEmpty(e) ? o : e;
+                    return false;
+                }
+                if (!RunNetshArgs(out o, out e, "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"))
+                {
+                    error = string.IsNullOrEmpty(e) ? o : e;
+                    return false;
+                }
                 return true;
             }
+        }
+
+        private static bool IsValidRuleName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 200) return false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (char.IsControl(c) || c == '"') return false;
+            }
+            return true;
         }
 
         public static bool AddProgram(string name, string path, bool allow, out string error)
         {
             error = string.Empty;
+            if (!IsValidRuleName(name)) { error = "Nombre de regla inválido."; return false; }
+            if (string.IsNullOrWhiteSpace(path) || path.IndexOf('"') >= 0) { error = "Ruta de programa inválida."; return false; }
             string action = allow ? "allow" : "block";
-            string args = "advfirewall firewall add rule name=\"" + name + "\" dir=in action=" + action + " program=\"" + path + "\" enable=yes";
             string o, e;
-            if (!RunNetsh(args, out o, out e)) { error = e; return false; }
-            string argsOut = "advfirewall firewall add rule name=\"" + name + " (salida)\" dir=out action=" + action + " program=\"" + path + "\" enable=yes";
-            RunNetsh(argsOut, out o, out e);
+            if (!RunNetshArgs(out o, out e, "advfirewall", "firewall", "add", "rule",
+                "name=" + name, "dir=in", "action=" + action, "program=" + path, "enable=yes"))
+            {
+                error = string.IsNullOrEmpty(e) ? o : e;
+                return false;
+            }
+            RunNetshArgs(out o, out e, "advfirewall", "firewall", "add", "rule",
+                "name=" + name + " (salida)", "dir=out", "action=" + action, "program=" + path, "enable=yes");
             return true;
         }
 
         public static bool RemoveProgram(string name, out string error)
         {
             error = string.Empty;
+            if (!IsValidRuleName(name)) { error = "Nombre de regla inválido."; return false; }
             string o, e;
-            RunNetsh("advfirewall firewall delete rule name=\"" + name + "\"", out o, out e);
-            RunNetsh("advfirewall firewall delete rule name=\"" + name + " (salida)\"", out o, out e);
+            RunNetshArgs(out o, out e, "advfirewall", "firewall", "delete", "rule", "name=" + name);
+            RunNetshArgs(out o, out e, "advfirewall", "firewall", "delete", "rule", "name=" + name + " (salida)");
             return true;
         }
 
         public static bool AddPort(string name, int port, string protocol, bool allow, out string error)
         {
             error = string.Empty;
+            if (!IsValidRuleName(name)) { error = "Nombre de regla inválido."; return false; }
+            if (port < 1 || port > 65535) { error = "Puerto fuera de rango (1-65535)."; return false; }
+            string proto = (protocol ?? string.Empty).Trim().ToUpperInvariant();
+            if (proto != "TCP" && proto != "UDP") { error = "Protocolo inválido (usa TCP o UDP)."; return false; }
+
             string action = allow ? "allow" : "block";
-            string proto = protocol.ToUpperInvariant();
-            string args = "advfirewall firewall add rule name=\"" + name + "\" dir=in action=" + action + " protocol=" + proto + " localport=" + port + " enable=yes";
+            string portStr = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             string o, e;
-            if (!RunNetsh(args, out o, out e)) { error = e; return false; }
-            string argsOut = "advfirewall firewall add rule name=\"" + name + " (salida)\" dir=out action=" + action + " protocol=" + proto + " localport=" + port + " enable=yes";
-            RunNetsh(argsOut, out o, out e);
+            if (!RunNetshArgs(out o, out e, "advfirewall", "firewall", "add", "rule",
+                "name=" + name, "dir=in", "action=" + action, "protocol=" + proto, "localport=" + portStr, "enable=yes"))
+            {
+                error = string.IsNullOrEmpty(e) ? o : e;
+                return false;
+            }
+            RunNetshArgs(out o, out e, "advfirewall", "firewall", "add", "rule",
+                "name=" + name + " (salida)", "dir=out", "action=" + action, "protocol=" + proto, "localport=" + portStr, "enable=yes");
             return true;
         }
 
         public static bool RemovePort(string name, out string error)
         {
-            error = string.Empty;
-            string o, e;
-            RunNetsh("advfirewall firewall delete rule name=\"" + name + "\"", out o, out e);
-            RunNetsh("advfirewall firewall delete rule name=\"" + name + " (salida)\"", out o, out e);
-            return true;
+            return RemoveProgram(name, out error);
         }
 
         public static List<string> ListRules()
         {
             List<string> result = new List<string>();
             string o, e;
-            if (RunNetsh("advfirewall firewall show rule name=all", out o, out e))
+            if (RunNetshArgs(out o, out e, "advfirewall", "firewall", "show", "rule", "name=all"))
             {
                 string[] lines = o.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
                 for (int i = 0; i < lines.Length; i++)
