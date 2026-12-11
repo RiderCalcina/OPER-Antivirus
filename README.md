@@ -9,6 +9,9 @@
 > [!IMPORTANT]
 > **Aviso de homenaje sin afiliación:** OpenPER Antivirus (OPER) es un tributo independiente de software libre inspirado en la estética clásica de PER Antivirus. No está afiliado, patrocinado ni respaldado por PER SYSTEMS S.A. ni utiliza sus binarios o firmas propietarias.
 
+> [!NOTE]
+> **Alcance técnico y defensa en profundidad:** Aunque OpenPER Antivirus (OPER) es una herramienta completamente funcional para análisis bajo demanda, cuarentena cifrada, detección mediante IOCs (STIX2) y protección de unidades USB, **no reemplaza al 100 % a una solución antivirus con integración a nivel de kernel** como Microsoft Defender (la cual incorpora controladores minifiltro de sistema de archivos, integración con AMSI, telemetría ETW y análisis heurístico/en la nube). Por defecto (`PauseDefender = false`), OPER está diseñado para operar como una **segunda capa complementaria** que convive con Windows Defender sin desactivarlo.
+
 ## En homenaje a Jorge Machado, pionero del software peruano
 
 Antes de que la ciberseguridad fuera una industria global omnipresente, en una época de disquetes, pantallas de MS-DOS y cabinas de internet que recién abrían sus puertas al mundo, **Jorge Machado** demostró que desde el Perú se podía crear tecnología capaz de competir de igual a igual con los gigantes del software.
@@ -26,11 +29,6 @@ Su visión trascendió las líneas de código y las bases de vacunas: dejó una 
 - **`src/Core.ClamAV`**: Wrapper de `clamd.exe` (socket TCP `127.0.0.1:3310`, `zINSTREAM`), `clamscan.exe`, `freshclam.exe`, convivencia con Windows Defender, IOCs (STIX2) y Cortafuegos de Windows.
 - **`src/Core.Monitor`**: Servicio residente Windows (`OpenPERResident`), monitoreo en tiempo real (`FileSystemWatcher`), unidades USB y planificador de tareas.
 - **`src/Core.Storage`**: Cuarentena cifrada (`AES-256-CBC` + `HMAC-SHA256` con clave protegida por DPAPI), configuración JSON (`settings.json`, `state.json`), historial y tareas programadas (`tasks.json`).
-
-## Recursos gráficos e icono oficial
-
-- **`assets/OPERlogo.png`**: Logo oficial del proyecto.
-- **`src/UI.Retro/app.ico`**: Icono multiresolución (`16`, `20`, `24`, `32`, `48`, `64`, `256` px) generado desde `assets/OPERlogo.png` e incrustado en `OpenPER.exe` y `percli.exe`.
 
 ## Uso por línea de comandos (`percli.exe`)
 
