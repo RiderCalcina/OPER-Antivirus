@@ -15,8 +15,8 @@
 
 ## Recursos gráficos e icono oficial
 
-- **`OPERlogo.png`**: Logo oficial del proyecto.
-- **`src/UI.Retro/app.ico`**: Icono multiresolución (`16`, `20`, `24`, `32`, `48`, `64`, `256` px) generado desde `OPERlogo.png` e incrustado en `OpenPER.exe` y `percli.exe`.
+- **`assets/OPERlogo.png`**: Logo oficial del proyecto.
+- **`src/UI.Retro/app.ico`**: Icono multiresolución (`16`, `20`, `24`, `32`, `48`, `64`, `256` px) generado desde `assets/OPERlogo.png` e incrustado en `OpenPER.exe` y `percli.exe`.
 
 ## Uso por línea de comandos (`percli.exe`)
 

@@ -12,10 +12,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="..\..\OPERlogo.png">
+    <EmbeddedResource Include="..\..\assets\OPERlogo.png">
       <LogicalName>OpenPER.UI.Retro.OPERlogo.png</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\..\lookandfeel.png">
+    <EmbeddedResource Include="..\..\assets\lookandfeel.png">
       <LogicalName>OpenPER.UI.Retro.lookandfeel.png</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Include="app.ico">
