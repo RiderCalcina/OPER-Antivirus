@@ -2,8 +2,22 @@
 
 **OpenPER Antivirus (OPER)** es un proyecto homenaje de código abierto al clásico **PER Antivirus** (PER SYSTEMS S.A.), construido en **C# (.NET 8 / Windows Forms)** sobre la arquitectura y motor de **ClamGuard** y **ClamAV**.
 
+<p align="center">
+  <img src="assets/interfaz.png" alt="Interfaz clásica de OpenPER Antivirus (OPER)" width="820" />
+</p>
+
 > [!IMPORTANT]
 > **Aviso de homenaje sin afiliación:** OpenPER Antivirus (OPER) es un tributo independiente de software libre inspirado en la estética clásica de PER Antivirus. No está afiliado, patrocinado ni respaldado por PER SYSTEMS S.A. ni utiliza sus binarios o firmas propietarias.
+
+## En homenaje a Jorge Machado, pionero del software peruano
+
+Antes de que la ciberseguridad fuera una industria global omnipresente, en una época de disquetes, pantallas de MS-DOS y cabinas de internet que recién abrían sus puertas al mundo, **Jorge Machado** demostró que desde el Perú se podía crear tecnología capaz de competir de igual a igual con los gigantes del software.
+
+Al dar vida a **PER Antivirus**, no solo construyó una herramienta eficaz y ligera para defender miles de computadoras en hogares, universidades, oficinas y empresas de toda Latinoamérica; construyó un símbolo de ingenio local. Para toda una generación de usuarios y programadores, ver aquella interfaz carmesí escaneando el disco duro —o ejecutar `PERD.EXE` desde la línea de comandos— fue el primer encuentro cercano con la seguridad informática y la prueba tangible de que el talento hecho en casa podía proteger al mundo.
+
+Su visión trascendió las líneas de código y las bases de vacunas: dejó una huella imborrable en la historia de la informática peruana y sembró la curiosidad en quienes hoy siguen programando, investigando y creando software con la misma pasión independiente.
+
+*Gracias, Jorge Machado, por abrir camino y demostrar que las grandes ideas no entienden de fronteras. Tu legado sigue vivo en la memoria de quienes crecimos frente a una pantalla protegida por tu trabajo.*
 
 ## Arquitectura (4 capas)
 
