@@ -143,7 +143,7 @@ namespace OpenPER.Core.ClamAV
         {
             lock (Sync)
             {
-                bool pause = settings == null || settings.PauseDefender;
+                bool pause = settings != null && settings.PauseDefender;
                 AddExclusions(settings, log);
 
                 DefenderMarker existing = LoadMarker();

@@ -36,7 +36,7 @@ namespace OpenPER.Core.Storage
 
         public AppSettings()
         {
-            PauseDefender = true;
+            PauseDefender = false;
             MaxScanFileSizeMB = 200;
             Language = "es-ES";
             ScanArchives = true;
@@ -57,7 +57,7 @@ namespace OpenPER.Core.Storage
         private void OnDeserializing(StreamingContext context)
         {
             // Los archivos antiguos no contienen estas opciones.
-            PauseDefender = true;
+            PauseDefender = false;
             MaxScanFileSizeMB = 200;
             Language = "es-ES";
             ScanArchives = true;
